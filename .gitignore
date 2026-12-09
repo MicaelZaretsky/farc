@@ -1,0 +1,13 @@
+build/
+test_work/
+bench_work/
+prof_tmp*/
+*.zip
+*.tar.zst
+*.tzst
+*.zst
+*.7z
+*.rar
+*.o
+*.a
+farc.exe

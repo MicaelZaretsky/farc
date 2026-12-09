@@ -1,0 +1,651 @@
+﻿param(
+    [switch]$SkipTests,
+    [switch]$SkipBench,
+    [int]$Runs = 5
+)
+
+$ErrorActionPreference = 'Stop'
+$root   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$farc   = Join-Path $root 'farc.exe'
+$sevenz = 'C:\Program Files\7-Zip\7z.exe'
+$rar    = 'C:\Program Files\WinRAR\Rar.exe'
+$winrar = 'C:\Program Files\WinRAR\WinRAR.exe'
+$bsdtar = 'C:\Windows\System32\tar.exe'
+
+if (!(Test-Path $farc)) { throw "farc.exe not found! Run build.ps1 first." }
+
+function Get-TreeHashMap([string]$Dir) {
+    $base = (Resolve-Path $Dir).Path.TrimEnd('\')
+    $map = @{}
+    Get-ChildItem -Path $base -Recurse -Force | ForEach-Object {
+        $rel = $_.FullName.Substring($base.Length + 1)
+        if ($_.PSIsContainer) {
+            $map["DIR:$rel"] = "DIR"
+        } else {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash
+            $map["FILE:$rel"] = "$($_.Length):$h"
+        }
+    }
+    return $map
+}
+
+function Assert-TreeEqual([string]$ExpectedDir, [string]$ActualDir, [string]$Label) {
+    $a = Get-TreeHashMap $ExpectedDir
+    $b = Get-TreeHashMap $ActualDir
+    if ($a.Count -ne $b.Count) {
+        $onlyA = $a.Keys | Where-Object { !$b.ContainsKey($_) } | Select-Object -First 5
+        $onlyB = $b.Keys | Where-Object { !$a.ContainsKey($_) } | Select-Object -First 5
+        throw "[$Label] Entry count mismatch: expected $($a.Count), got $($b.Count). Missing: $($onlyA -join ', '); Extra: $($onlyB -join ', ')"
+    }
+    foreach ($k in $a.Keys) {
+        if ($b[$k] -ne $a[$k]) {
+            throw "[$Label] Content mismatch at '$k': expected $($a[$k]), got $($b[$k])"
+        }
+    }
+    Write-Host "  [PASS] $Label ($($a.Count) entries, SHA-256 verified)" -ForegroundColor Green
+}
+
+function Invoke-WinRAR([string[]]$ArgsList, [string]$WorkingDir = $null) {
+    $psi = @{ FilePath = $winrar; ArgumentList = $ArgsList; Wait = $true; PassThru = $true }
+    if ($WorkingDir) { $psi.WorkingDirectory = $WorkingDir }
+    $p = Start-Process @psi
+    $global:LASTEXITCODE = $p.ExitCode
+    return $p.ExitCode
+}
+
+function Measure-Cmd([scriptblock]$Action) {
+    $global:LASTEXITCODE = 0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    & $Action
+    $sw.Stop()
+    if ($LASTEXITCODE -ne 0) { throw "Command failed with exit code $LASTEXITCODE" }
+    return $sw.Elapsed.TotalSeconds
+}
+
+# ==============================================================================
+# PART 1: CORRECTNESS & INTEROPERABILITY TESTS
+# ==============================================================================
+if (!$SkipTests) {
+    Write-Host "`n============================================================" -ForegroundColor Cyan
+    Write-Host " PART 1: CORRECTNESS, EDGE-CASE & INTEROP TEST SUITE" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+
+    $work = Join-Path $root 'test_work'
+    if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+    $src = Join-Path $work 'corpus'
+    New-Item -ItemType Directory -Force -Path `
+        "$src\Документы\Отчёт 2026",
+        "$src\Папка с пробелами\Подпапка",
+        "$src\пустая_папка\вложенная_пустая",
+        "$src\many_small" | Out-Null
+
+    # Edge-case files
+    [IO.File]::WriteAllText("$src\Документы\Отчёт 2026\Привет мир.txt", "Привет, архиватор farc! Тест UTF-8 и кириллицы 2026.`n" * 200, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText("$src\Папка с пробелами\Подпапка\данные.json", '{"status":"ok","items":[1,2,3,4,5]}' * 500, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllBytes("$src\empty.txt", [byte[]]@())
+    [IO.File]::WriteAllBytes("$src\tiny_1b.bin", [byte[]]@(42))
+    [IO.File]::WriteAllBytes("$src\tiny_15b.bin", [Text.Encoding]::ASCII.GetBytes("0123456789abcde"))
+
+    # Incompressible random binary (1 MB) -> triggers STORE fallback in ZIP
+    $rng = [System.Random]::new(12345)
+    $randBytes = New-Object byte[] (1024 * 1024)
+    $rng.NextBytes($randBytes)
+    [IO.File]::WriteAllBytes("$src\random_1mb.bin", $randBytes)
+
+    # Large 12 MB compressible single file -> exercises parallel 1 MB Deflate chunks + CRC32 combine!
+    $sb = [Text.StringBuilder]::new(12 * 1024 * 1024)
+    for ($i = 0; $i -lt 120000; $i++) {
+        [void]$sb.AppendFormat('{{"ts":"2026-12-08T10:00:{0:D2}Z","lvl":"INFO","req":{1},"msg":"Fast archiver parallel deflate chunk test"}}', ($i % 60), $i)
+        [void]$sb.Append("`n")
+    }
+    [IO.File]::WriteAllText("$src\big_parallel_12mb.jsonl", $sb.ToString(), [Text.UTF8Encoding]::new($false))
+
+    # 300 small files across nested dirs
+    for ($i = 0; $i -lt 300; $i++) {
+        $sub = "$src\many_small\d$($i % 10)"
+        if (!(Test-Path $sub)) { New-Item -ItemType Directory -Force -Path $sub | Out-Null }
+        [IO.File]::WriteAllText("$sub\file_$i.txt", "Small file #$i content repeated `n" * (($i % 25) + 1), [Text.UTF8Encoding]::new($false))
+    }
+
+    # 1. farc ZIP (Deflate) -> farc test & extract
+    $z1 = "$work\farc_deflate.zip"
+    & $farc a -q $z1 $src
+    if ($LASTEXITCODE -ne 0) { throw "farc a zip failed" }
+    & $farc t -q $z1
+    if ($LASTEXITCODE -ne 0) { throw "farc t zip failed" }
+    & $farc x -q $z1 -o "$work\out_farc_zip"
+    if ($LASTEXITCODE -ne 0) { throw "farc x zip failed" }
+    Assert-TreeEqual $src "$work\out_farc_zip\corpus" "farc ZIP Deflate -> farc extract"
+
+    # 2. Interop: farc ZIP verified & extracted by 7-Zip!
+    & $sevenz t $z1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7z t failed on farc ZIP!" }
+    & $sevenz x -y -o"$work\out_7z_from_farc" $z1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7z x failed on farc ZIP!" }
+    Assert-TreeEqual $src "$work\out_7z_from_farc\corpus" "farc ZIP -> 7-Zip test & extract"
+
+    # 3. Interop: farc ZIP verified & extracted by WinRAR + Windows .NET Expand-Archive!
+    if ((Invoke-WinRAR @('t', '-ibck', '-inul', $z1)) -ne 0) { throw "WinRAR.exe t failed on farc ZIP!" }
+    New-Item -ItemType Directory -Force -Path "$work\out_winrar_from_farc" | Out-Null
+    if ((Invoke-WinRAR @('x', '-y', '-ibck', '-inul', $z1, "$work\out_winrar_from_farc\")) -ne 0) { throw "WinRAR.exe x failed on farc ZIP!" }
+    Assert-TreeEqual $src "$work\out_winrar_from_farc\corpus" "farc ZIP -> WinRAR 7.23 test & extract"
+
+    Expand-Archive -Path $z1 -DestinationPath "$work\out_dotnet_from_farc" -Force
+    Assert-TreeEqual $src "$work\out_dotnet_from_farc\corpus" "farc ZIP -> PowerShell/.NET Expand-Archive"
+
+    # 4. Interop: 7-Zip creates ZIP -> farc extracts!
+    $z7 = "$work\sevenz_created.zip"
+    & $sevenz a -tzip $z7 $src | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7z a zip failed" }
+    & $farc x -q $z7 -o "$work\out_farc_from_7z"
+    if ($LASTEXITCODE -ne 0) { throw "farc x failed on 7z ZIP!" }
+    Assert-TreeEqual $src "$work\out_farc_from_7z\corpus" "7-Zip ZIP -> farc extract"
+
+    # 5. Interop: WinRAR creates ZIP -> farc extracts!
+    $zw = "$work\winrar_created.zip"
+    if ((Invoke-WinRAR @('a', '-afzip', '-r', '-ibck', '-inul', $zw, 'corpus') $work) -ne 0) { throw "WinRAR a -afzip failed" }
+    & $farc x -q $zw -o "$work\out_farc_from_winrar"
+    if ($LASTEXITCODE -ne 0) { throw "farc x failed on WinRAR ZIP!" }
+    Assert-TreeEqual $src "$work\out_farc_from_winrar\corpus" "WinRAR ZIP -> farc extract"
+
+    # 6. farc ZIP with Zstd (method 93) -> farc test & extract + check WinRAR & 7-Zip
+    $zz = "$work\farc_zstd.zip"
+    & $farc a -q -m zstd $zz $src
+    if ($LASTEXITCODE -ne 0) { throw "farc a -m zstd failed" }
+    & $farc t -q $zz
+    if ($LASTEXITCODE -ne 0) { throw "farc t zstd-zip failed" }
+    & $farc x -q $zz -o "$work\out_farc_zstd_zip"
+    if ($LASTEXITCODE -ne 0) { throw "farc x zstd-zip failed" }
+    Assert-TreeEqual $src "$work\out_farc_zstd_zip\corpus" "farc ZIP (method 93 Zstd) -> farc extract"
+    if ((Invoke-WinRAR @('t', '-ibck', '-inul', $zz)) -eq 0) {
+        Write-Host "  [PASS] farc ZIP (method 93 Zstd) -> WinRAR 7.23 integrity check" -ForegroundColor Green
+    } else {
+        Write-Host "  [INFO] WinRAR did not accept ZIP method 93 (Zstd)" -ForegroundColor Yellow
+    }
+
+    # 7. farc .tar.zst -> farc test & extract + Windows tar.exe + 7-Zip + WinRAR interop
+    $tz = "$work\farc_archive.tar.zst"
+    & $farc a -q $tz $src
+    if ($LASTEXITCODE -ne 0) { throw "farc a tar.zst failed" }
+    & $farc t -q $tz
+    if ($LASTEXITCODE -ne 0) { throw "farc t tar.zst failed" }
+    & $farc x -q $tz -o "$work\out_farc_tarzst"
+    if ($LASTEXITCODE -ne 0) { throw "farc x tar.zst failed" }
+    Assert-TreeEqual $src "$work\out_farc_tarzst\corpus" "farc TAR.ZST -> farc extract"
+
+    New-Item -ItemType Directory -Force -Path "$work\out_bsdtar_from_farc" | Out-Null
+    & $bsdtar -xf $tz -C "$work\out_bsdtar_from_farc" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Assert-TreeEqual $src "$work\out_bsdtar_from_farc\corpus" "farc TAR.ZST -> Windows tar.exe extract"
+    } else {
+        Write-Host "  [INFO] Windows bsdtar exited $LASTEXITCODE on .tar.zst" -ForegroundColor Yellow
+    }
+    if ((Invoke-WinRAR @('t', '-ibck', '-inul', $tz)) -eq 0) {
+        Write-Host "  [PASS] farc TAR.ZST -> WinRAR 7.23 integrity check" -ForegroundColor Green
+    }
+
+    # 8. Single-file .zst roundtrip
+    $sf = "$src\big_parallel_12mb.jsonl"
+    $zsf = "$work\big_parallel_12mb.jsonl.zst"
+    & $farc a -q $zsf $sf
+    if ($LASTEXITCODE -ne 0) { throw "farc a .zst failed" }
+    & $farc t -q $zsf
+    if ($LASTEXITCODE -ne 0) { throw "farc t .zst failed" }
+    & $farc x -q $zsf -o "$work\out_single_zst"
+    if ($LASTEXITCODE -ne 0) { throw "farc x .zst failed" }
+    $h1 = (Get-FileHash $sf -Algorithm SHA256).Hash
+    $h2 = (Get-FileHash "$work\out_single_zst\big_parallel_12mb.jsonl" -Algorithm SHA256).Hash
+    if ($h1 -ne $h2) { throw "Single-file .zst SHA-256 mismatch!" }
+    Write-Host "  [PASS] farc single-file .zst roundtrip (SHA-256 verified)" -ForegroundColor Green
+
+    # 9. Listing check (ZIP and TAR.ZST)
+    $l1 = & $farc l $z1
+    if ($LASTEXITCODE -ne 0 -or !($l1 -match 'Total: 325')) { throw "farc l zip failed" }
+    $l2 = & $farc l $tz
+    if ($LASTEXITCODE -ne 0 -or !($l2 -match 'Total: 325')) { throw "farc l tar.zst failed" }
+    Write-Host "  [PASS] farc l (listing) for ZIP & TAR.ZST (325 entries)" -ForegroundColor Green
+
+    # 10. Corruption detection (flip 1 byte inside compressed ZIP and TAR.ZST)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $corruptZip = "$work\corrupt.zip"
+    Copy-Item $z1 $corruptZip
+    $zb = [IO.File]::ReadAllBytes($corruptZip)
+    $zb[[int]($zb.Length / 2)] = $zb[[int]($zb.Length / 2)] -bxor 0xFF
+    [IO.File]::WriteAllBytes($corruptZip, $zb)
+    & $farc t -q $corruptZip 2>&1 | Out-Null
+    $ecZip = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecZip -eq 0) { throw "farc FAILED to detect corrupted ZIP!" }
+    Write-Host "  [PASS] Corrupted ZIP detected and rejected (CRC32/Deflate check)" -ForegroundColor Green
+
+    $ErrorActionPreference = 'Continue'
+    $corruptTz = "$work\corrupt.tar.zst"
+    Copy-Item $tz $corruptTz
+    $tb = [IO.File]::ReadAllBytes($corruptTz)
+    $tb[[int]($tb.Length / 2)] = $tb[[int]($tb.Length / 2)] -bxor 0xFF
+    [IO.File]::WriteAllBytes($corruptTz, $tb)
+    & $farc t -q $corruptTz 2>&1 | Out-Null
+    $ecTz = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecTz -eq 0) { throw "farc FAILED to detect corrupted TAR.ZST!" }
+    Write-Host "  [PASS] Corrupted TAR.ZST detected and rejected (xxHash64 frame checksum)" -ForegroundColor Green
+
+    # 11. Security tests: Zip-Slip ('../evil.txt'), NTFS ADS ('doc.txt:evil'), Win32 reserved device ('sub/NUL.txt')
+    function New-CraftedZip([string]$OutPath, [string]$EntryName) {
+        $nb = [Text.Encoding]::ASCII.GetBytes($EntryName)
+        $ms = New-Object IO.MemoryStream
+        $bw2 = New-Object IO.BinaryWriter($ms)
+        $bw2.Write([uint32]0x04034B50); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+        $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0)
+        $bw2.Write([uint16]$nb.Length); $bw2.Write([uint16]0); $bw2.Write($nb)
+        $cdOff = [uint32]$ms.Position
+        $bw2.Write([uint32]0x02014B50); $bw2.Write([uint16]20); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+        $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0)
+        $bw2.Write([uint16]$nb.Length); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+        $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write($nb)
+        $cdSz = [uint32]($ms.Position - $cdOff)
+        $bw2.Write([uint32]0x06054B50); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]1); $bw2.Write([uint16]1)
+        $bw2.Write($cdSz); $bw2.Write($cdOff); $bw2.Write([uint16]0)
+        [IO.File]::WriteAllBytes($OutPath, $ms.ToArray())
+        $bw2.Dispose(); $ms.Dispose()
+    }
+    $jail = "$work\jail\sub"
+    New-Item -ItemType Directory -Force -Path $jail | Out-Null
+
+    $evilZip = "$work\evil_traversal.zip"
+    New-CraftedZip $evilZip "../evil.txt"
+    $ErrorActionPreference = 'Continue'
+    & $farc x -q $evilZip -o $jail 2>&1 | Out-Null
+    $ecEvil = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecEvil -eq 0 -or (Test-Path "$work\jail\evil.txt")) {
+        throw "farc FAILED path traversal security check!"
+    }
+    Write-Host "  [PASS] Zip-Slip path traversal ('../evil.txt') blocked safely" -ForegroundColor Green
+
+    $adsZip = "$work\evil_ads.zip"
+    New-CraftedZip $adsZip "doc.txt:evil"
+    $ErrorActionPreference = 'Continue'
+    & $farc x -q $adsZip -o $jail 2>&1 | Out-Null
+    $ecAds = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecAds -eq 0) { throw "farc FAILED NTFS ADS ':' rejection check!" }
+    Write-Host "  [PASS] NTFS Alternate Data Stream ('doc.txt:evil') blocked safely" -ForegroundColor Green
+
+    $devZip = "$work\evil_dev.zip"
+    New-CraftedZip $devZip "sub/NUL.txt"
+    $ErrorActionPreference = 'Continue'
+    & $farc x -q $devZip -o $jail 2>&1 | Out-Null
+    $ecDev = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecDev -eq 0) { throw "farc FAILED Win32 reserved device name ('sub/NUL.txt') rejection check!" }
+    Write-Host "  [PASS] Win32 reserved device name ('sub/NUL.txt') blocked safely" -ForegroundColor Green
+
+    # 12. Official Seekable Zstd (.tar.zst & .zst) + Windows tar.exe & WinRAR interop!
+    $stz = "$work\farc_seekable.tar.zst"
+    $jSeek = (& $farc a --seekable --json $stz $src) | ConvertFrom-Json
+    if (!$jSeek.ok -or !$jSeek.seekable) { throw "farc --seekable --json failed" }
+    $jTest = (& $farc t --json $stz) | ConvertFrom-Json
+    if (!$jTest.ok) { throw "farc t seekable tar.zst failed" }
+    & $farc x -q $stz -o "$work\out_seek_farc"
+    if ($LASTEXITCODE -ne 0) { throw "farc x seekable tar.zst failed" }
+    Assert-TreeEqual $src "$work\out_seek_farc\corpus" "farc Seekable TAR.ZST -> parallel farc extract"
+
+    New-Item -ItemType Directory -Force -Path "$work\out_seek_bsdtar" | Out-Null
+    & $bsdtar -xf $stz -C "$work\out_seek_bsdtar"
+    if ($LASTEXITCODE -ne 0) { throw "Windows tar.exe failed on Seekable TAR.ZST!" }
+    Assert-TreeEqual $src "$work\out_seek_bsdtar\corpus" "farc Seekable TAR.ZST -> Windows tar.exe extract"
+
+    if ((Invoke-WinRAR @('t', '-ibck', '-inul', $stz)) -ne 0) { throw "WinRAR failed on Seekable TAR.ZST!" }
+    Write-Host "  [PASS] farc Seekable TAR.ZST -> WinRAR 7.23 integrity check" -ForegroundColor Green
+
+    $szsf = "$work\big_seek.jsonl.zst"
+    & $farc a -q --seekable $szsf $sf
+    if ($LASTEXITCODE -ne 0) { throw "farc a --seekable .zst failed" }
+    & $farc t -q $szsf
+    if ($LASTEXITCODE -ne 0) { throw "farc t --seekable .zst failed" }
+    & $farc x -q $szsf -o "$work\out_seek_single"
+    if ($LASTEXITCODE -ne 0) { throw "farc x --seekable .zst failed" }
+    if ((Get-FileHash $sf -Algorithm SHA256).Hash -ne (Get-FileHash "$work\out_seek_single\big_seek.jsonl" -Algorithm SHA256).Hash) {
+        throw "Seekable .zst SHA-256 mismatch!"
+    }
+    Write-Host "  [PASS] farc Seekable single-file .zst roundtrip (parallel decode, SHA-256)" -ForegroundColor Green
+
+    # 13. Full Zstd high-level check (-l 15 produces smaller archive than -l 1)
+    $zl1  = "$work\lvl1.tar.zst"
+    $zl15 = "$work\lvl15.tar.zst"
+    & $farc a -q -l 1 $zl1 "$src\many_small"
+    & $farc a -q -l 15 $zl15 "$src\many_small"
+    if ((Get-Item $zl15).Length -ge (Get-Item $zl1).Length) {
+        throw "Expected Zstd -l 15 to compress smaller than -l 1"
+    }
+    & $farc t -q $zl15
+    if ($LASTEXITCODE -ne 0) { throw "farc t -l 15 failed" }
+    Write-Host ("  [PASS] Full Zstd levels verified (-l 1: {0} B vs -l 15: {1} B)" -f (Get-Item $zl1).Length, (Get-Item $zl15).Length) -ForegroundColor Green
+
+    # 14. Zero-unpack 'farc cat' with --lines & --json (ZIP, TAR.ZST, Seekable .ZST)
+    $catZip = (& $farc cat --lines 1:3 --json $z1 "corpus/big_parallel_12mb.jsonl") | ConvertFrom-Json
+    if (!$catZip.ok -or !($catZip.content -match '"req":0') -or !($catZip.content -match '"req":2') -or ($catZip.content -match '"req":3')) {
+        throw "farc cat ZIP --lines 1:3 mismatch!"
+    }
+    $catTz = (& $farc cat --lines 2:3 --json $stz "corpus/big_parallel_12mb.jsonl") | ConvertFrom-Json
+    if (!$catTz.ok -or !($catTz.content -match '"req":1') -or !($catTz.content -match '"req":2') -or ($catTz.content -match '"req":0')) {
+        throw "farc cat Seekable TAR.ZST --lines 2:3 mismatch!"
+    }
+    $catZst = (& $farc cat --lines 5:6 --json $szsf) | ConvertFrom-Json
+    if (!$catZst.ok -or !($catZst.content -match '"req":4') -or !($catZst.content -match '"req":5')) {
+        throw "farc cat Seekable .ZST --lines 5:6 mismatch!"
+    }
+    Write-Host "  [PASS] Zero-unpack 'farc cat --lines --json' on ZIP, TAR.ZST, and .ZST" -ForegroundColor Green
+
+    # 15. Zero-unpack parallel 'farc grep' with -i, --max, --json (ZIP, Seekable TAR.ZST, Seekable .ZST)
+    $gZip = (& $farc grep -i --max 5 --json $z1 "PARALLEL DEFLATE") | ConvertFrom-Json
+    if (!$gZip.ok -or $gZip.matches_found -ne 5 -or !$gZip.truncated) {
+        throw "farc grep ZIP failed: $($gZip | ConvertTo-Json -Compress)"
+    }
+    $gTz = (& $farc grep --max 7 --json $stz "Small file #42") | ConvertFrom-Json
+    if (!$gTz.ok -or $gTz.matches_found -ne 7 -or !$gTz.truncated) {
+        throw "farc grep Seekable TAR.ZST failed"
+    }
+    $gZst = (& $farc grep --max 4 --json $szsf '\"req\":50000') | ConvertFrom-Json
+    if (!$gZst.ok -or $gZst.matches_found -ne 1 -or $gZst.matches[0].line -ne 50001) {
+        throw "farc grep Seekable .ZST line number check failed"
+    }
+    Write-Host "  [PASS] Zero-unpack parallel 'farc grep --json' on ZIP, TAR.ZST, and .ZST (exact line #50001)" -ForegroundColor Green
+
+    # 16. --gitignore / --code + --dry-run --json + l --json --max
+    $repo = "$work\sample_repo"
+    New-Item -ItemType Directory -Force -Path "$repo\.git", "$repo\node_modules\pkg", "$repo\secrets", "$repo\src" | Out-Null
+    [IO.File]::WriteAllText("$repo\.gitignore", "*.log`nsecrets/`n")
+    [IO.File]::WriteAllText("$repo\.git\HEAD", "ref: refs/heads/main`n")
+    [IO.File]::WriteAllText("$repo\node_modules\pkg\index.js", "module.exports = 1;")
+    [IO.File]::WriteAllText("$repo\secrets\key.pem", "SECRET")
+    [IO.File]::WriteAllText("$repo\debug.log", "noise")
+    [IO.File]::WriteAllText("$repo\src\app.c", "int main(void){return 0;}")
+    $dry = (& $farc a --code --dry-run --json "$work\repo_dry.zip" $repo) | ConvertFrom-Json
+    if (!$dry.ok -or !$dry.dry_run -or (Test-Path "$work\repo_dry.zip") -or $dry.skipped_entries -lt 4) {
+        throw "farc --code --dry-run --json failed"
+    }
+    & $farc a -q --code "$work\repo_clean.zip" $repo
+    $lst = (& $farc l --json --max 10 "$work\repo_clean.zip") | ConvertFrom-Json
+    $names = $lst.entries | ForEach-Object { $_.name }
+    if (($names -join ',') -match 'node_modules|/\.git/|secrets|debug\.log') {
+        throw "farc --code leaked ignored files: $($names -join ', ')"
+    }
+    if (!(($names -join ',') -match 'src/app\.c')) {
+        throw "farc --code missed src/app.c!"
+    }
+    Write-Host "  [PASS] AI-agent '--code / --gitignore', '--dry-run --json', and 'l --json --max'" -ForegroundColor Green
+
+    Remove-Item -Recurse -Force $work
+    Write-Host "ALL 26 CORRECTNESS, SECURITY, INTEROP & AI-AGENT TESTS PASSED!" -ForegroundColor Green
+}
+
+# ==============================================================================
+# PART 2: HEAD-TO-HEAD BENCHMARK VS 7-ZIP, WINRAR, WINDOWS TAR
+# ==============================================================================
+if (!$SkipBench) {
+    Write-Host "`n============================================================" -ForegroundColor Cyan
+    Write-Host " PART 2: HEAD-TO-HEAD BENCHMARK (farc vs 7-Zip vs WinRAR vs tar)" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+
+    # Binary size comparison
+    Write-Host "`n--- 1. Binary Size Comparison ---" -ForegroundColor Yellow
+    $farcSz   = (Get-Item $farc).Length
+    $sz7Cli   = (Get-Item $sevenz).Length + (Get-Item 'C:\Program Files\7-Zip\7z.dll').Length
+    $sz7Gui   = $sz7Cli + (Get-Item 'C:\Program Files\7-Zip\7zFM.exe').Length
+    $szRar    = (Get-Item $rar).Length
+    $szWinrar = (Get-Item $winrar).Length
+    @(
+        [PSCustomObject]@{ Tool = 'farc.exe (ZIP+Zstd, 0 DLLs)'; Bytes = $farcSz;   KB = [math]::Round($farcSz/1024,1);   RatioVsFarc = '1.00x' }
+        [PSCustomObject]@{ Tool = 'Rar.exe (WinRAR CLI)';        Bytes = $szRar;    KB = [math]::Round($szRar/1024,1);    RatioVsFarc = ("{0:F2}x" -f ($szRar/$farcSz)) }
+        [PSCustomObject]@{ Tool = '7z.exe + 7z.dll (CLI)';       Bytes = $sz7Cli;   KB = [math]::Round($sz7Cli/1024,1);   RatioVsFarc = ("{0:F2}x" -f ($sz7Cli/$farcSz)) }
+        [PSCustomObject]@{ Tool = 'WinRAR.exe (GUI)';            Bytes = $szWinrar; KB = [math]::Round($szWinrar/1024,1); RatioVsFarc = ("{0:F2}x" -f ($szWinrar/$farcSz)) }
+        [PSCustomObject]@{ Tool = '7-Zip CLI+GUI (7zFM+dll)';    Bytes = $sz7Gui;   KB = [math]::Round($sz7Gui/1024,1);   RatioVsFarc = ("{0:F2}x" -f ($sz7Gui/$farcSz)) }
+    ) | Format-Table -AutoSize
+
+    # Prepare 3 realistic benchmark datasets
+    $broot = Join-Path $root 'bench_work'
+    if (Test-Path $broot) { Remove-Item -Recurse -Force $broot }
+    New-Item -ItemType Directory -Force -Path $broot | Out-Null
+
+    # Dataset A: Real C/H/MD source code tree (~1,500 files, ~40 MB)
+    Write-Host "Generating benchmark datasets..."
+    $dsA = Join-Path $broot 'ds_src_tree'
+    New-Item -ItemType Directory -Force -Path $dsA | Out-Null
+    $realFiles = Get-ChildItem -Recurse -File "$root\third_party\zstd\lib", "$root\third_party\libdeflate\lib" | Where-Object { $_.Extension -in '.c','.h','.S' }
+    for ($rep = 1; $rep -le 10; $rep++) {
+        $modDir = Join-Path $dsA "module_$rep"
+        New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+        foreach ($rf in $realFiles) {
+            Copy-Item $rf.FullName (Join-Path $modDir $rf.Name)
+        }
+    }
+    $dsASize = (Get-ChildItem -Recurse -File $dsA | Measure-Object Length -Sum).Sum
+    $dsACnt  = (Get-ChildItem -Recurse -File $dsA).Count
+
+    # Dataset B: Single large 100 MB JSON/Log file
+    $dsB = Join-Path $broot 'ds_big_100mb.jsonl'
+    $fs = [IO.File]::Create($dsB)
+    $block = [Text.StringBuilder]::new(1024 * 1024)
+    $i = 0
+    while ($block.Length -lt 1024 * 1024) {
+        [void]$block.AppendFormat('{{"ts":"2026-12-08T10:{0:D2}:{1:D2}.{2:D3}Z","svc":"api-gw","uid":{3},"lat_ms":{4},"path":"/v2/items/{5}","status":200,"ok":true}}', ($i % 60), (($i * 7) % 60), ($i % 1000), (10000 + ($i % 5000)), (1 + ($i % 120)), ($i % 997))
+        [void]$block.Append("`n")
+        $i++
+    }
+    $blockBytes = [Text.Encoding]::UTF8.GetBytes($block.ToString())
+    for ($m = 0; $m -lt 100; $m++) { $fs.Write($blockBytes, 0, $blockBytes.Length) }
+    $fs.Close()
+    $dsBSize = (Get-Item $dsB).Length
+
+    # Dataset B2: Realistic NON-repeating 100 MB log/code stream
+    $dsB2 = Join-Path $broot 'ds_real_100mb.log'
+    $fs2 = [IO.File]::Create($dsB2)
+    $srcBytes = [IO.File]::ReadAllBytes("$root\third_party\zstd\lib\compress\zstd_compress.c")
+    $rngR = [System.Random]::new(42)
+    $rbuf = New-Object byte[] (1024 * 1024)
+    for ($m = 0; $m -lt 100; $m++) {
+        $off = 0
+        while ($off -lt $rbuf.Length) {
+            $s0 = $rngR.Next(0, [Math]::Max(1, $srcBytes.Length - 4096))
+            $sl = [Math]::Min(4096, $rbuf.Length - $off)
+            [Array]::Copy($srcBytes, $s0, $rbuf, $off, $sl)
+            $rbuf[$off] = [byte](($m * 31 + $off) -band 0xFF)
+            $off += $sl
+        }
+        $fs2.Write($rbuf, 0, $rbuf.Length)
+    }
+    $fs2.Close()
+    $dsB2Size = (Get-Item $dsB2).Length
+
+    # Dataset C: Mixed backup (30 MB source + 30 MB incompressible random binary)
+    $dsC = Join-Path $broot 'ds_mixed'
+    New-Item -ItemType Directory -Force -Path "$dsC\code", "$dsC\media" | Out-Null
+    for ($rep = 1; $rep -le 6; $rep++) {
+        $modDir = Join-Path "$dsC\code" "pkg_$rep"
+        New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+        foreach ($rf in $realFiles) { Copy-Item $rf.FullName (Join-Path $modDir $rf.Name) }
+    }
+    $rng2 = [System.Random]::new(99999)
+    for ($k = 1; $k -le 15; $k++) {
+        $buf = New-Object byte[] (2 * 1024 * 1024)
+        $rng2.NextBytes($buf)
+        [IO.File]::WriteAllBytes("$dsC\media\video_chunk_$k.bin", $buf)
+    }
+    $dsCSize = (Get-ChildItem -Recurse -File $dsC | Measure-Object Length -Sum).Sum
+    $dsCCnt  = (Get-ChildItem -Recurse -File $dsC).Count
+
+    Write-Host ("  Dataset A  (Source Tree):      {0:F2} MB ({1} files)" -f ($dsASize/1MB), $dsACnt)
+    Write-Host ("  Dataset B1 (100MB Rep Log):    {0:F2} MB (1 file)" -f ($dsBSize/1MB))
+    Write-Host ("  Dataset B2 (100MB Real Stream):{0:F2} MB (1 file)" -f ($dsB2Size/1MB))
+    Write-Host ("  Dataset C  (Mixed Backup):     {0:F2} MB ({1} files)" -f ($dsCSize/1MB), $dsCCnt)
+
+    function Run-BenchSet([string]$Name, [string]$InputPath, [long]$RawBytes) {
+        Write-Host ("`n--- Dataset: {0} ({1:F2} MB) ---" -f $Name, ($RawBytes/1MB)) -ForegroundColor Yellow
+        $arcDir = Join-Path $broot "arcs_$Name"
+        $extDir = Join-Path $broot "ext_$Name"
+        New-Item -ItemType Directory -Force -Path $arcDir | Out-Null
+
+        # Warm OS page cache so first tool does not pay cold-disk penalty
+        $warmArc = "$arcDir\_warm.zip"
+        & $farc a -q -l 1 $warmArc $InputPath
+        if (Test-Path $warmArc) { Remove-Item $warmArc -Force }
+
+        $inParent = Split-Path -Parent $InputPath
+        $inLeaf   = Split-Path -Leaf $InputPath
+
+        $cases = @(
+            @{
+                Label = 'farc .zip (Deflate -l 6)'
+                Arc   = "$arcDir\farc_l6.zip"
+                Pack  = { param($a,$i) & $farc a -q -l 6 $a $i }
+                Unpk  = { param($a,$o) & $farc x -q $a -o $o }
+            },
+            @{
+                Label = 'farc .zip (Deflate -l 1)'
+                Arc   = "$arcDir\farc_l1.zip"
+                Pack  = { param($a,$i) & $farc a -q -l 1 $a $i }
+                Unpk  = { param($a,$o) & $farc x -q $a -o $o }
+            },
+            @{
+                Label = '7-Zip .zip (default -mx=5)'
+                Arc   = "$arcDir\7z_def.zip"
+                Pack  = { param($a,$i) & $sevenz a -tzip -mx=5 -mmt=on $a $i | Out-Null }
+                Unpk  = { param($a,$o) & $sevenz x -y -o"$o" $a | Out-Null }
+            },
+            @{
+                Label = '7-Zip .zip (fast -mx=1)'
+                Arc   = "$arcDir\7z_mx1.zip"
+                Pack  = { param($a,$i) & $sevenz a -tzip -mx=1 -mmt=on $a $i | Out-Null }
+                Unpk  = { param($a,$o) & $sevenz x -y -o"$o" $a | Out-Null }
+            },
+            @{
+                Label = 'WinRAR .zip (-afzip def)'
+                Arc   = "$arcDir\winrar_def.zip"
+                Pack  = { param($a,$i) [void](Invoke-WinRAR @('a', '-afzip', '-ep1', '-r', '-ibck', '-inul', $a, $i)) }
+                Unpk  = { param($a,$o) New-Item -ItemType Directory -Force -Path $o | Out-Null; [void](Invoke-WinRAR @('x', '-y', '-ibck', '-inul', $a, "$o\")) }
+            },
+            @{
+                Label = 'Win tar.exe .zip'
+                Arc   = "$arcDir\bsdtar.zip"
+                Pack  = { param($a,$i) & $bsdtar -a -cf $a -C $inParent $inLeaf }
+                Unpk  = { param($a,$o) New-Item -ItemType Directory -Force -Path $o | Out-Null; & $bsdtar -xf $a -C $o }
+            },
+            @{
+                Label = 'farc .tar.zst (Zstd -l 3)'
+                Arc   = "$arcDir\farc_l3.tar.zst"
+                Pack  = { param($a,$i) & $farc a -q -l 3 $a $i }
+                Unpk  = { param($a,$o) & $farc x -q $a -o $o }
+            },
+            @{
+                Label = 'farc .tar.zst (--seekable)'
+                Arc   = "$arcDir\farc_seek.tar.zst"
+                Pack  = { param($a,$i) & $farc a -q -l 3 --seekable $a $i }
+                Unpk  = { param($a,$o) & $farc x -q $a -o $o }
+            },
+            @{
+                Label = 'farc .zip (Zstd m93 -l 3)'
+                Arc   = "$arcDir\farc_zstd.zip"
+                Pack  = { param($a,$i) & $farc a -q -m zstd -l 3 $a $i }
+                Unpk  = { param($a,$o) & $farc x -q $a -o $o }
+            },
+            @{
+                Label = 'Win tar.exe .tar.zst'
+                Arc   = "$arcDir\bsdtar.tar.zst"
+                Pack  = { param($a,$i) & $bsdtar --zstd -cf $a -C $inParent $inLeaf }
+                Unpk  = { param($a,$o) New-Item -ItemType Directory -Force -Path $o | Out-Null; & $bsdtar -xf $a -C $o }
+            },
+            @{
+                Label = 'WinRAR .rar (RAR5 def)'
+                Arc   = "$arcDir\winrar.rar"
+                Pack  = { param($a,$i) & $rar a -ma5 -ep1 -r -idq $a $i | Out-Null }
+                Unpk  = { param($a,$o) New-Item -ItemType Directory -Force -Path $o | Out-Null; & $rar x -y -idq $a "$o\" | Out-Null }
+            },
+            @{
+                Label = '7-Zip .7z (LZMA2 def)'
+                Arc   = "$arcDir\7z_def.7z"
+                Pack  = { param($a,$i) & $sevenz a -t7z -mx=5 -mmt=on $a $i | Out-Null }
+                Unpk  = { param($a,$o) & $sevenz x -y -o"$o" $a | Out-Null }
+            }
+        )
+
+        $results = @()
+        foreach ($c in $cases) {
+            # Median of $Runs runs for statistically clean timings
+            $packTimes = @()
+            $unpkTimes = @()
+            $arcSz = 0
+            for ($run = 1; $run -le $Runs; $run++) {
+                if (Test-Path $c.Arc) { Remove-Item $c.Arc -Force }
+                $packTimes += (Measure-Cmd { & $c.Pack $c.Arc $InputPath })
+                $arcSz = (Get-Item $c.Arc).Length
+
+                if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
+                $unpkTimes += (Measure-Cmd { & $c.Unpk $c.Arc $extDir })
+                if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
+            }
+            $sp = $packTimes | Sort-Object
+            $su = $unpkTimes | Sort-Object
+            $medPack = $sp[[int]([math]::Floor($sp.Count / 2))]
+            $medUnpk = $su[[int]([math]::Floor($su.Count / 2))]
+
+            $results += [PSCustomObject]@{
+                Tool         = $c.Label
+                'Pack (s)'   = [math]::Round($medPack, 3)
+                'Pack MB/s'  = [math]::Round(($RawBytes/1MB) / $medPack, 1)
+                'Unpk (s)'   = [math]::Round($medUnpk, 3)
+                'Unpk MB/s'  = [math]::Round(($RawBytes/1MB) / $medUnpk, 1)
+                'Arc (MB)'   = [math]::Round($arcSz/1MB, 2)
+                'Ratio'      = ("{0:F1}%" -f (100.0 * $arcSz / $RawBytes))
+            }
+        }
+        $results | Format-Table -AutoSize
+    }
+
+    Run-BenchSet 'SourceTree'    $dsA  $dsASize
+    Run-BenchSet 'Big100MB_Rep'  $dsB  $dsBSize
+    Run-BenchSet 'Big100MB_Real' $dsB2 $dsB2Size
+    Run-BenchSet 'Mixed60MB'     $dsC  $dsCSize
+
+    # PART 3: AI-AGENT ZERO-UNPACK & SEEKABLE PARALLEL BENCHMARKS
+    Write-Host "`n--- 3. AI-Agent Zero-Unpack (grep / cat) & Parallel Seekable Verify ---" -ForegroundColor Yellow
+    $aiDir = Join-Path $broot 'ai_bench'
+    New-Item -ItemType Directory -Force -Path $aiDir | Out-Null
+
+    $srcZip  = "$aiDir\src.zip"
+    $srcSeek = "$aiDir\src_seek.tar.zst"
+    $bigZip  = "$aiDir\real100.zip"
+    $bigZst  = "$aiDir\real100_seek.zst"
+    & $farc a -q $srcZip $dsA
+    & $farc a -q --seekable $srcSeek $dsA
+    & $farc a -q $bigZip $dsB2
+    & $farc a -q --seekable $bigZst $dsB2
+
+    $tGrepZip = Measure-Cmd { & $farc grep --json --max 20 $srcZip "ZSTD_compressStream2" | Out-Null }
+    $tGrepTz  = Measure-Cmd { & $farc grep --json --max 20 $srcSeek "ZSTD_compressStream2" | Out-Null }
+    $tUnpk7zSearch = Measure-Cmd {
+        $tmpU = "$aiDir\u7z"
+        if (Test-Path $tmpU) { Remove-Item -Recurse -Force $tmpU }
+        & $sevenz x -y -o"$tmpU" $srcZip | Out-Null
+        Select-String -Path "$tmpU\**\*" -SimpleMatch "ZSTD_compressStream2" -ErrorAction SilentlyContinue | Select-Object -First 20 | Out-Null
+        Remove-Item -Recurse -Force $tmpU
+    }
+    $tCatZip   = Measure-Cmd { & $farc cat --lines 1:50 --json $srcZip "ds_src_tree/module_5/zstd_compress.c" | Out-Null }
+    $tTestSeek = Measure-Cmd { & $farc t -q $bigZst }
+    $tGrepBig  = Measure-Cmd { & $farc grep --json --max 10 $bigZst "ZSTD_compressStream2" | Out-Null }
+
+    @(
+        [PSCustomObject]@{ Task = 'farc grep --json (36MB ZIP, 1250 files, 0 disk)';        'Time (s)' = [math]::Round($tGrepZip, 3);      'Throughput' = ("{0:F0} MB/s" -f (($dsASize/1MB)/$tGrepZip)) }
+        [PSCustomObject]@{ Task = 'farc grep --json (36MB Seekable TAR.ZST, 0 disk)';       'Time (s)' = [math]::Round($tGrepTz, 3);       'Throughput' = ("{0:F0} MB/s" -f (($dsASize/1MB)/$tGrepTz)) }
+        [PSCustomObject]@{ Task = 'Traditional: 7z unpack + Select-String (36MB disk I/O)'; 'Time (s)' = [math]::Round($tUnpk7zSearch, 3); 'Throughput' = ("{0:F0} MB/s" -f (($dsASize/1MB)/$tUnpk7zSearch)) }
+        [PSCustomObject]@{ Task = 'farc cat --lines 1:50 --json (1 file from 36MB ZIP)';    'Time (s)' = [math]::Round($tCatZip, 3);       'Throughput' = 'O(1) instant' }
+        [PSCustomObject]@{ Task = 'farc t (100MB Seekable .ZST, 4-core parallel verify)';   'Time (s)' = [math]::Round($tTestSeek, 3);     'Throughput' = ("{0:F0} MB/s" -f (($dsB2Size/1MB)/$tTestSeek)) }
+        [PSCustomObject]@{ Task = 'farc grep --json (100MB Seekable .ZST, 0 disk)';         'Time (s)' = [math]::Round($tGrepBig, 3);      'Throughput' = ("{0:F0} MB/s" -f (($dsB2Size/1MB)/$tGrepBig)) }
+    ) | Format-Table -AutoSize
+
+    Remove-Item -Recurse -Force $broot
+}

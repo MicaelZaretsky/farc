@@ -1,0 +1,149 @@
+# Patch against upstream ebiggers/libdeflate commit d168ceb
+# Adds libdeflate_deflate_compress_sync() for parallel RFC 1951 single-file ZIP Deflate
+
+diff --git a/lib/deflate_compress.c b/lib/deflate_compress.c
+index c915d11..4f38293 100644
+--- a/lib/deflate_compress.c
++++ b/lib/deflate_compress.c
+@@ -806,6 +806,9 @@ struct deflate_output_bitstream {
+ 
+ 	/* true if the output buffer ran out of space */
+ 	bool overflow;
++
++	/* farc extension: force all blocks to have BFINAL=0 */
++	bool force_non_final;
+ };
+ 
+ /*
+@@ -1895,6 +1898,9 @@ deflate_flush_block(struct libdeflate_compressor *c,
+ 	ASSERT(out_next <= os->end);
+ 	ASSERT(!os->overflow);
+ 
++	if (os->force_non_final)
++		is_final_block = false;
++
+ 	/* Precompute the precode items and build the precode. */
+ 	deflate_precompute_huffman_header(c);
+ 
+@@ -2589,8 +2595,9 @@ choose_max_block_end(const u8 *in_block_begin, const u8 *in_end,
+  * This is the level 0 "compressor".  It always outputs uncompressed blocks.
+  */
+ static size_t
+-deflate_compress_none(const u8 *in, size_t in_nbytes,
+-		      u8 *out, size_t out_nbytes_avail)
++deflate_compress_none_ex(const u8 *in, size_t in_nbytes,
++			 u8 *out, size_t out_nbytes_avail,
++			 bool final_stream)
+ {
+ 	const u8 *in_next = in;
+ 	const u8 *in_end;
+@@ -2607,7 +2614,7 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
+ 		if (out_nbytes_avail < 5)
+ 			return 0;
+ 		/* BFINAL and BTYPE */
+-		*out_next++ = 1 | (DEFLATE_BLOCKTYPE_UNCOMPRESSED << 1);
++		*out_next++ = (final_stream ? 1 : 0) | (DEFLATE_BLOCKTYPE_UNCOMPRESSED << 1);
+ 		/* LEN and NLEN */
+ 		put_unaligned_le32(0xFFFF0000, out_next);
+ 		return 5;
+@@ -2619,7 +2626,7 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
+ 		size_t len = UINT16_MAX;
+ 
+ 		if (in_end - in_next <= UINT16_MAX) {
+-			bfinal = 1;
++			bfinal = final_stream ? 1 : 0;
+ 			len = in_end - in_next;
+ 		}
+ 		if (out_end - out_next < 5 + len)
+@@ -2643,6 +2650,13 @@ deflate_compress_none(const u8 *in, size_t in_nbytes,
+ 	return out_next - out;
+ }
+ 
++static size_t
++deflate_compress_none(const u8 *in, size_t in_nbytes,
++		      u8 *out, size_t out_nbytes_avail)
++{
++	return deflate_compress_none_ex(in, in_nbytes, out, out_nbytes_avail, true);
++}
++
+ /*
+  * This is a faster variant of deflate_compress_greedy().  It uses the
+  * ht_matchfinder rather than the hc_matchfinder.  It also skips the block
+@@ -4373,6 +4387,7 @@ libdeflate_deflate_compress(struct libdeflate_compressor *c,
+ 	os.next = out;
+ 	os.end = os.next + out_nbytes_avail;
+ 	os.overflow = false;
++	os.force_non_final = false;
+ 
+ 	/* Call the actual compression function. */
+ 	(*c->impl)(c, in, in_nbytes, &os);
+@@ -4396,6 +4411,47 @@ libdeflate_deflate_compress(struct libdeflate_compressor *c,
+ 	return os.next - (u8 *)out;
+ }
+ 
++LIBDEFLATEAPI size_t
++libdeflate_deflate_compress_sync(struct libdeflate_compressor *c,
++				 const void *in, size_t in_nbytes,
++				 void *out, size_t out_nbytes_avail)
++{
++	struct deflate_output_bitstream os;
++
++	if (unlikely(in_nbytes > PTRDIFF_MAX))
++		return 0;
++	if (unlikely(out_nbytes_avail > PTRDIFF_MAX))
++		out_nbytes_avail = PTRDIFF_MAX;
++	if (unlikely(out_nbytes_avail < 6))
++		return 0;
++
++	if (unlikely(in_nbytes <= c->max_passthrough_size))
++		return deflate_compress_none_ex(in, in_nbytes,
++						out, out_nbytes_avail, false);
++
++	os.bitbuf = 0;
++	os.bitcount = 0;
++	os.next = out;
++	os.end = os.next + (out_nbytes_avail - 6);
++	os.overflow = false;
++	os.force_non_final = true;
++
++	(*c->impl)(c, in, in_nbytes, &os);
++
++	if (os.overflow)
++		return 0;
++
++	/* Append empty non-final stored block to byte-align (Z_SYNC_FLUSH) */
++	ASSERT(os.bitcount <= 7);
++	*os.next++ = (u8)os.bitbuf;
++	if (os.bitcount > 5)
++		*os.next++ = 0;
++	put_unaligned_le32(0xFFFF0000, os.next);
++	os.next += 4;
++
++	return os.next - (u8 *)out;
++}
++
+ LIBDEFLATEAPI void
+ libdeflate_free_compressor(struct libdeflate_compressor *c)
+ {
+diff --git a/libdeflate.h b/libdeflate.h
+index d6d3181..9fd935e 100644
+--- a/libdeflate.h
++++ b/libdeflate.h
+@@ -90,6 +90,17 @@ libdeflate_deflate_compress(struct libdeflate_compressor *compressor,
+ 			    const void *in, size_t in_nbytes,
+ 			    void *out, size_t out_nbytes_avail);
+ 
++/*
++ * farc extension: compress a chunk as non-final DEFLATE block(s) terminated
++ * with a byte-aligned empty stored sync block (BFINAL=0, BTYPE=00, LEN=0).
++ * Multiple chunks can be compressed in parallel and concatenated before a
++ * final libdeflate_deflate_compress() chunk to form a valid RFC 1951 stream.
++ */
++LIBDEFLATEAPI size_t
++libdeflate_deflate_compress_sync(struct libdeflate_compressor *compressor,
++				 const void *in, size_t in_nbytes,
++				 void *out, size_t out_nbytes_avail);
++
+ /*
+  * libdeflate_deflate_compress_bound() returns a worst-case upper bound on the
+  * number of bytes of compressed data that may be produced by compressing any
