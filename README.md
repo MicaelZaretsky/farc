@@ -129,7 +129,7 @@ Measured on **Intel Core i5-7300HQ** (4 physical cores, AVX2/BMI2, Windows, warm
 
 ## Security, Caveats & Limitations
 
-- **Not yet fuzzed with AFL++ / libFuzzer under ASan/UBSan.** `test_and_bench.ps1` runs **26 / 26** automated SHA-256, interop, and security tests (Zip-Slip `../`, NTFS Alternate Data Streams `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9` including extensions like `sub/NUL.txt`, trailing dots/spaces, 1-byte corruption via CRC32/xxHash64, and a 512 MB per-entry cap on in-memory `cat`/`grep` inside `.zip`/`.tar.zst`), **but do not run a fresh C11 archive parser on untrusted archives from unknown sources until it has continuous fuzzing.**
+- **Initial libFuzzer pass merged, but not yet continuously fuzzed.** Five ZIP64/PAX parser fixes from an initial `libFuzzer` + ASan/UBSan pass by Christopher Wellons (`@skeeto`) plus a follow-up PAX short-record underflow guard are merged and covered by `test_and_bench.ps1` (**31 / 31** automated SHA-256, interop, security, and fuzz-regression tests: Zip-Slip `../`, NTFS Alternate Data Streams `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9` including extensions like `sub/NUL.txt`, trailing dots/spaces, 1-byte corruption via CRC32/xxHash64, malformed ZIP64/PAX bounds, and a 512 MB per-entry cap on in-memory `cat`/`grep`/`t`). **Still, do not run a young C11 archive parser on untrusted archives from unknown sources until it has continuous fuzzing.**
 - **Supported formats:** `.zip` (Deflate / Zstd method 93 / Store), `.tar.zst`, and `.zst`. No `.7z`, `.rar` extraction, `.iso`, encryption, multi-volume archives, or GUI.
 - **Platform:** Windows-only for now (`src/win_fs.c`). Unsigned MinGW binaries may trigger Windows SmartScreen until signed. Porting the OS/threading wrapper to POSIX (`pthreads`, `opendir`, `mmap`) is the planned next step.
 
@@ -141,7 +141,7 @@ Requires MinGW-w64 GCC on `PATH` (e.g., [w64devkit](https://github.com/skeeto/w6
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildLibs
-powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 26 correctness/security/interop tests
+powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 31 correctness/security/fuzz-regression tests
 powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -Runs 5        # Full benchmark suite (median of 5 runs)
 ```
 

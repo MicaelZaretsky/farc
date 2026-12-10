@@ -1416,8 +1416,10 @@ static void pax_parse_records(const char *data, size_t len,
             rlen = rlen * 10 + (size_t)(data[p] - '0');
             p++;
         }
-        /* rlen > len - pos rejects wrap-around lengths without overflow */
-        if (rlen == 0 || p >= len || data[p] != ' ' || rlen > len - pos) break;
+        /* Reject missing/overflowed lengths and records shorter than their own
+         * digit prefix + space (e.g. "1 " would underflow (pos + rlen) - p). */
+        if (rlen == 0 || p >= len || data[p] != ' ' ||
+            rlen > len - pos || rlen <= p - pos) break;
         p++;
         const char *rec = data + p;
         size_t rec_len = (pos + rlen) - p;

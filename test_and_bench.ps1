@@ -380,8 +380,127 @@ if (!$SkipTests) {
     }
     Write-Host "  [PASS] AI-agent '--code / --gitignore', '--dry-run --json', and 'l --json --max'" -ForegroundColor Green
 
+    # 17. Fuzz-regression & malformed-archive hardening tests
+    # 17a. ZIP64 EOCD locator offset overflow (z64_off = 2^64 - 56)
+    $z64Ov = "$work\fuzz_z64_loc_overflow.zip"
+    $ms = New-Object IO.MemoryStream; $bw2 = New-Object IO.BinaryWriter($ms)
+    $bw2.Write([uint32]0x07064B50); $bw2.Write([uint32]0); $bw2.Write([uint64]([uint64]::MaxValue - 55)); $bw2.Write([uint32]1)
+    $bw2.Write([uint32]0x06054B50); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]::MaxValue); $bw2.Write([uint16]::MaxValue)
+    $bw2.Write([uint32]::MaxValue); $bw2.Write([uint32]::MaxValue); $bw2.Write([uint16]0)
+    [IO.File]::WriteAllBytes($z64Ov, $ms.ToArray()); $bw2.Dispose(); $ms.Dispose()
+    $ErrorActionPreference = 'Continue'
+    & $farc l $z64Ov 2>&1 | Out-Null; $ec17a = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ec17a -ne 1) { throw "ZIP64 EOCD locator overflow expected clean exit 1, got $ec17a" }
+    Write-Host "  [PASS] Malformed ZIP64 EOCD locator offset overflow rejected cleanly" -ForegroundColor Green
+
+    # 17b. 98-byte ZIP64 entry-count bomb (50,000,000 claimed entries, cd_size = 0)
+    $z64Bomb = "$work\fuzz_z64_count_bomb.zip"
+    $ms = New-Object IO.MemoryStream; $bw2 = New-Object IO.BinaryWriter($ms)
+    $bw2.Write([uint32]0x06064B50); $bw2.Write([uint64]44); $bw2.Write([uint16]45); $bw2.Write([uint16]45)
+    $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write([uint64]50000000); $bw2.Write([uint64]50000000)
+    $bw2.Write([uint64]0); $bw2.Write([uint64]0)
+    $bw2.Write([uint32]0x07064B50); $bw2.Write([uint32]0); $bw2.Write([uint64]0); $bw2.Write([uint32]1)
+    $bw2.Write([uint32]0x06054B50); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]::MaxValue); $bw2.Write([uint16]::MaxValue)
+    $bw2.Write([uint32]::MaxValue); $bw2.Write([uint32]::MaxValue); $bw2.Write([uint16]0)
+    [IO.File]::WriteAllBytes($z64Bomb, $ms.ToArray()); $bw2.Dispose(); $ms.Dispose()
+    $ErrorActionPreference = 'Continue'
+    $out17b = & $farc l $z64Bomb 2>&1; $ec17b = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ec17b -ne 0 -or !($out17b -match 'Total: 0 entries')) {
+        throw "ZIP64 50M entry-count bomb failed: exit=$ec17b"
+    }
+    Write-Host "  [PASS] 98-byte ZIP64 50M entry-count OOM bomb clamped safely" -ForegroundColor Green
+
+    # 17c. Truncated central directory (1 valid entry + 1 truncated CDH)
+    $zTrunc = "$work\fuzz_trunc_cd.zip"
+    $ms = New-Object IO.MemoryStream; $bw2 = New-Object IO.BinaryWriter($ms)
+    $nm1 = [Text.Encoding]::ASCII.GetBytes('ok.txt')
+    $bw2.Write([uint32]0x02014B50); $bw2.Write([uint16]20); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+    $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0)
+    $bw2.Write([uint16]$nm1.Length); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+    $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write($nm1)
+    # Second CDH declares name_len = 500 with 0 trailing bytes
+    $bw2.Write([uint32]0x02014B50); $bw2.Write([uint16]20); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+    $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write([uint32]0)
+    $bw2.Write([uint16]500); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+    $bw2.Write([uint32]0); $bw2.Write([uint32]0)
+    $cdSzT = [uint32]$ms.Position
+    $bw2.Write([uint32]0x06054B50); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]2); $bw2.Write([uint16]2)
+    $bw2.Write($cdSzT); $bw2.Write([uint32]0); $bw2.Write([uint16]0)
+    [IO.File]::WriteAllBytes($zTrunc, $ms.ToArray()); $bw2.Dispose(); $ms.Dispose()
+    $ErrorActionPreference = 'Continue'
+    & $farc l $zTrunc 2>&1 | Out-Null; $ec17c = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ec17c -ne 1) { throw "Truncated ZIP CD expected clean exit 1, got $ec17c" }
+    Write-Host "  [PASS] Truncated ZIP central directory rejected cleanly" -ForegroundColor Green
+
+    # 17d. Test-mode ZIP entry claiming 2 GB uncompressed (capped at 512 MB)
+    $zTestCap = "$work\fuzz_test_cap.zip"
+    $ms = New-Object IO.MemoryStream; $bw2 = New-Object IO.BinaryWriter($ms)
+    $nm2 = [Text.Encoding]::ASCII.GetBytes('huge.bin')
+    $bw2.Write([uint32]0x04034B50); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]8)
+    $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]2); $bw2.Write([uint32]2147483648)
+    $bw2.Write([uint16]$nm2.Length); $bw2.Write([uint16]0); $bw2.Write($nm2); $bw2.Write([byte]3); $bw2.Write([byte]0)
+    $cdOffCap = [uint32]$ms.Position
+    $bw2.Write([uint32]0x02014B50); $bw2.Write([uint16]20); $bw2.Write([uint16]20); $bw2.Write([uint16]0); $bw2.Write([uint16]8)
+    $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint32]0); $bw2.Write([uint32]2); $bw2.Write([uint32]2147483648)
+    $bw2.Write([uint16]$nm2.Length); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]0)
+    $bw2.Write([uint32]0); $bw2.Write([uint32]0); $bw2.Write($nm2)
+    $cdSzCap = [uint32]($ms.Position - $cdOffCap)
+    $bw2.Write([uint32]0x06054B50); $bw2.Write([uint16]0); $bw2.Write([uint16]0); $bw2.Write([uint16]1); $bw2.Write([uint16]1)
+    $bw2.Write($cdSzCap); $bw2.Write($cdOffCap); $bw2.Write([uint16]0)
+    [IO.File]::WriteAllBytes($zTestCap, $ms.ToArray()); $bw2.Dispose(); $ms.Dispose()
+    $ErrorActionPreference = 'Continue'
+    $out17d = (& $farc t $zTestCap 2>&1 | Out-String); $ec17d = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ec17d -ne 1 -or !($out17d -match '512 MB in-memory test limit')) {
+        throw "Test-mode 512 MB cap check failed: exit=$ec17d out=$out17d"
+    }
+    Write-Host "  [PASS] Test-mode ZIP 2 GB claim rejected by 512 MB in-memory cap" -ForegroundColor Green
+
+    # 17e. Malformed PAX record lengths (2^64-5 wrap-around & short '1 ' / '00001 ' underflow)
+    function New-CraftedPaxTarZst([string]$OutTarZst, [string]$PaxPayload) {
+        $tarBytes = New-Object byte[] 2048
+        $tn = [Text.Encoding]::ASCII.GetBytes('pax_fuzz')
+        [Array]::Copy($tn, 0, $tarBytes, 0, $tn.Length)
+        $pb = [Text.Encoding]::ASCII.GetBytes($PaxPayload)
+        $oct = [Convert]::ToString($pb.Length, 8).PadLeft(11, '0')
+        [Array]::Copy([Text.Encoding]::ASCII.GetBytes($oct), 0, $tarBytes, 124, 11)
+        $tarBytes[156] = [byte][char]'x'
+        [Array]::Copy([Text.Encoding]::ASCII.GetBytes('ustar'), 0, $tarBytes, 257, 5)
+        for ($i = 148; $i -lt 156; $i++) { $tarBytes[$i] = 32 }
+        $sum = 0; for ($i = 0; $i -lt 512; $i++) { $sum += $tarBytes[$i] }
+        $chk = [Text.Encoding]::ASCII.GetBytes(([Convert]::ToString($sum, 8).PadLeft(6, '0')) + "`0 ")
+        [Array]::Copy($chk, 0, $tarBytes, 148, 8)
+        [Array]::Copy($pb, 0, $tarBytes, 512, $pb.Length)
+        $rawTar = "$OutTarZst.raw.tar"
+        $tmpZst = "$OutTarZst.raw.zst"
+        [IO.File]::WriteAllBytes($rawTar, $tarBytes)
+        & $farc a -q $tmpZst $rawTar
+        if ($LASTEXITCODE -ne 0) { throw "Failed to pack crafted PAX tar" }
+        Move-Item -Force $tmpZst $OutTarZst
+        Remove-Item -Force $rawTar
+    }
+    $paxCases = @(
+        "5 a=1`n18446744073709551611 path=x`n",
+        "1 ",
+        "00001 "
+    )
+    $pi = 0
+    foreach ($pp in $paxCases) {
+        $pi++
+        $pFile = "$work\fuzz_pax_$pi.tar.zst"
+        New-CraftedPaxTarZst $pFile $pp
+        $ErrorActionPreference = 'Continue'
+        & $farc l $pFile 2>&1 | Out-Null; $ecPax = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($ecPax -ne 0) { throw "Malformed PAX case #$pi crashed or failed with exit=$ecPax" }
+    }
+    Write-Host "  [PASS] Malformed PAX record-length overflow & short-record underflow handled safely" -ForegroundColor Green
+
     Remove-Item -Recurse -Force $work
-    Write-Host "ALL 26 CORRECTNESS, SECURITY, INTEROP & AI-AGENT TESTS PASSED!" -ForegroundColor Green
+    Write-Host "ALL 31 CORRECTNESS, SECURITY, FUZZ-REGRESSION & INTEROP TESTS PASSED!" -ForegroundColor Green
 }
 
 # ==============================================================================
