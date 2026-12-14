@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FARC_VERSION "1.0.0"
+#define FARC_VERSION "1.1.0"
 
 #define FARC_ZIP_STORE   0
 #define FARC_ZIP_DEFLATE 8
@@ -38,6 +38,7 @@ typedef struct {
     size_t max_matches;  /* --max N: limit matches (grep) or entries (list), 0 = unlimited */
     uint64_t line_start; /* --lines A:B (1-based inclusive, 0 = start) */
     uint64_t line_end;   /* --lines A:B (1-based inclusive, 0 = end) */
+    const char *glob_filter; /* --glob <pat>: filter entries in l, grep, x */
 } farc_opts;
 
 typedef struct {
@@ -142,6 +143,13 @@ void farc_emit_cat_output(const char *entry_name, const uint8_t *buf, size_t len
 const uint8_t *farc_memmem_ci(const uint8_t *hay, size_t hlen,
                               const uint8_t *needle, size_t nlen, bool ignore_case);
 bool farc_glob_match(const char *pat, const char *str);
+bool farc_entry_matches_glob(const char *entry_name, const char *glob_pat);
+
+/* Thread-safe first-error diagnostic capture (surfaced inside --json errors) */
+void farc_clear_error(void);
+void farc_set_error(const char *fmt, ...);
+const char *farc_get_error(void);
+void farc_emit_json_error(const char *fallback);
 
 /* Little-endian helpers */
 static inline uint16_t farc_rd16(const uint8_t *p) {

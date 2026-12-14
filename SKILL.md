@@ -1,49 +1,72 @@
 ---
 name: farc-archiver
 description: >-
-  Fast zero-DLL Windows CLI archiver for .zip, .tar.zst, and .zst with
-  agent-friendly JSON output, --code/--gitignore filtering, Seekable Zstd,
-  and zero-unpack cat/grep directly inside compressed archives.
+  Fast (~27 ms startup), zero-DLL Windows CLI archiver (`farc.exe`) for .zip
+  (including PK-based .docx, .xlsx, .pptx, .whl, .jar, .apk, .epub), .tar.zst,
+  .zst, .tar.gz/.tgz, .gz, and .tar. Use whenever creating, testing, listing,
+  selectively extracting (--glob), or zero-unpack inspecting (cat --lines,
+  parallel grep --json) archives on Windows instead of slow PowerShell
+  Compress-Archive/Expand-Archive or Python zipfile scripts.
 ---
 
-# farc: Agent CLI Skill
+# farc: Windows Agent CLI Archiver (`v1.1.0`)
 
-Use `farc.exe` instead of `7z`, `tar`, or PowerShell `Compress-Archive`/`Expand-Archive` when you need fast archiving, safe non-interactive execution, structured JSON responses, or zero-unpack inspection of compressed files.
+`farc.exe` is installed on `PATH` (`C:\Users\Mikhail\farc\farc.exe`, 755.5 KB, zero external DLLs, ~27 ms cold launch). Prefer `farc` over PowerShell `Compress-Archive`/`Expand-Archive`, `tar.exe`, or one-off Python `zipfile` scripts for supported formats.
+
+## Supported Formats & Hidden Superpowers
+
+| Format | Create (`a`) | Read / List / Cat / Grep / Extract | Streaming / Size Notes |
+| --- | --- | --- | --- |
+| `.zip` (Deflate / Zstd m93 / Store) | Parallel (`libdeflate` + 1 MB chunks) | Parallel mmap (`l`, `t`, `x`, `cat`, `grep`) | ZIP64 >4 GiB & >65,535 files verified |
+| `.docx`, `.xlsx`, `.pptx`, `.whl`, `.jar`, `.apk`, `.epub` | — | **Auto-detected via `PK` magic!** | Instant zero-unpack `l`, `cat`, `grep` inside Office/Java/Python packages |
+| `.tar.zst` / `.tzst` / `.zst` | MT Zstd or `--seekable` | Streaming + parallel `--seekable` decode | **Any size (multi-GB streaming, bounded RAM)** |
+| `.tar.gz` / `.tgz` / `.gz` | Parallel RFC 1952 (`pigz`-style, any size) | Multi-member `libdeflate` AVX2 | **Read capped at 512 MB uncompressed** (see Caveats below!) |
+| `.tar` | Streaming | Streaming (`ustar` magic auto-detected) | Any size |
 
 ## Rules for AI Agents
 
-1. **Always pass `--json`** so output is structured, compact, and easy to parse without burning context tokens.
-2. **Never unpack an archive just to read or search a file:** use `farc l --json --max 50`, `farc cat --lines A:B --json`, and `farc grep --max 20 --json` directly in memory (0 bytes written to disk).
-3. **Always pass `--code` (or `--gitignore`) when archiving a repository** so `.git/`, `node_modules/`, `.venv/`, `target/`, and `.gitignore` entries are skipped automatically.
-4. **Use `--dry-run --json`** before creating large archives to inspect entry count and total bytes first.
-5. **Use `--seekable`** on large `.tar.zst` / `.zst` log archives to enable multi-core parallel verify and ~2.4 GB/s compressed `grep`.
+1. **Always pass `--json`** so output is structured and compact; on failures `stdout` returns `{"ok":false,"error":"<exact diagnostic>"}` so you rarely need to parse `stderr`.
+2. **Never unpack an archive just to inspect or search it:**
+   - List with caps & filters: `farc l --json --max 50 --glob "*.py" archive.zip`
+   - Read exact line slices: `farc cat --lines 1:80 --json archive.zip path/to/file.c`
+   - Parallel zero-unpack grep: `farc grep -i --max 20 --glob "*.json" --json archive.tar.gz "timeout"`
+3. **Always pass `-o <dir>` for extraction (`farc x`).** Passing a positional output directory without `-o` is rejected on purpose (`exit 1`) so files never spill into the current working directory.
+4. **Use `--glob <pattern>` for selective extraction** instead of unpacking huge archives just to get 1–2 binary files:
+   `farc x --json --glob "*.pdf" big.zip -o ./out`
+5. **Always pass `--code` (or `--gitignore`) when packing a repository** so `.git/`, `node_modules/`, `.venv/`, `target/`, and nested `.gitignore` rules are excluded automatically. Preview first with `--dry-run --json`.
+6. **Use `--seekable` when archiving large logs** (`.zst` / `.tar.zst`) for multi-core parallel verify and ~2.4 GB/s zero-unpack `grep`.
+
+## Caveats & When to Fall Back (Read Carefully!)
+
+- **`.gz` / `.tar.gz` / `.tgz` 512 MB uncompressed read limit:** Because `libdeflate` is a whole-buffer decoder, reading/listing/extracting `.gz` and `.tar.gz` is strictly capped at **512 MB uncompressed** to prevent OOM bombs.
+  - If `farc` returns `"gzip uncompressed size exceeds 512 MB in-memory limit"`, fall back to `tar.exe -xzf` or streaming Python `gzip`.
+  - When **creating** new multi-GB archives for later searching, prefer `.tar.zst --seekable` or `.zst --seekable` (streams at any size with bounded RAM) instead of `.gz`.
+- **In-memory `cat` / `grep` / `t` ZIP cap:** Single ZIP entries >512 MB cannot be buffered in `cat`/`grep`/`t` (real extraction `farc x` handles multi-GB ZIP64 entries via file-backed mapping).
+- **Unsupported formats:** `.7z`, `.rar`, `.xz`, `.bz2`, `.iso`, password-encrypted ZIPs, multi-volume archives → fall back to `7z.exe` or `tar.exe`.
+- **Untrusted archives:** Hardened against Zip-Slip (`../`), NTFS junctions/reparse points, NTFS ADS (`:`), Win32 reserved names (`NUL`/`CON`), NTFS case-collision races, and 55M-exec `libFuzzer` bugs — still extract unknown third-party archives into an isolated temp directory.
 
 ## Quick Reference
 
 ```powershell
-# Preview what will be packed (0 bytes written)
-farc.exe a --code --dry-run --json backup.tar.zst ./repo
+# Preview and pack a code repository cleanly
+farc a --code --dry-run --json snapshot.tar.zst ./repo
+farc a --code --json snapshot.tar.zst ./repo
+farc a --code --json release.zip ./repo
+farc a --code --json release.tar.gz ./repo
 
-# Pack a code repository cleanly (fast solid .tar.zst)
-farc.exe a --code --json backup.tar.zst ./repo
+# Inspect .zip, .tar.gz, .tar.zst, .tar, or Office/Python packages (.docx/.xlsx/.whl)
+farc l --json --max 50 --glob "*.xml" report.docx
+farc cat --lines 1:80 --json report.docx word/document.xml
+farc grep -i --max 20 --glob "*.py" --json pkg.whl "requests"
 
-# Pack a standard .zip (parallel libdeflate, 100% compatible with Explorer/7-Zip/WinRAR)
-farc.exe a --code --json release.zip ./repo
+# Selective extraction (always use -o <dir>)
+farc x --json --glob "docs/*.md" release.tar.gz -o ./extracted_docs
 
-# Create a seekable compressed log archive (parallel decode + fast grep)
-farc.exe a --seekable --json logs.jsonl.zst ./logs.jsonl
+# Multi-GB streaming logs (prefer --seekable .zst over .gz)
+farc a --seekable --json app.jsonl.zst ./app.jsonl
+farc grep --max 10 --json app.jsonl.zst '\"status\":500'
+farc cat --lines 50000:50020 --json app.jsonl.zst
 
-# Inspect archive contents with a token-safe entry cap
-farc.exe l --json --max 50 backup.zip
-
-# Read a specific line range directly from an archive (zero disk I/O)
-farc.exe cat --lines 1:80 --json backup.zip repo/src/main.c
-
-# Search inside a compressed archive without extracting (multi-threaded, skips binaries)
-farc.exe grep -i --max 20 --json backup.zip "NullReferenceException"
-farc.exe grep --max 10 --json logs.jsonl.zst '\"status\":500'
-
-# Verify archive integrity or extract
-farc.exe t --json backup.tar.zst
-farc.exe x --json backup.zip -o ./restored
+# Verify integrity
+farc t --json release.zip
 ```

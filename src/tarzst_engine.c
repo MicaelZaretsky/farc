@@ -1,5 +1,9 @@
 #include "tarzst_engine.h"
+#include "libdeflate.h"
 #include "zstd.h"
+
+#define GZ_CHUNK_SIZE       (1024U * 1024U)
+#define GZIP_INMEM_MAX_BYTES (512ULL * 1024ULL * 1024ULL)
 
 #define ZST_IN_BUF_SIZE     (512U * 1024U)
 #define ZST_OUT_BUF_SIZE    (256U * 1024U)
@@ -303,13 +307,223 @@ static int seek_enc_finish(seek_enc_ctx *ctx, farc_buf_writer *bw, bool had_erro
 }
 
 /* =========================================================================
- * UNIFIED STREAMING ZSTD WRITER (monolithic MT OR official Seekable Zstd)
+ * PARALLEL RFC 1952 GZIP STREAM WRITER (pigz-style via libdeflate sync-flush)
  * ========================================================================= */
 
 typedef struct {
+    uint8_t *raw;
+    size_t raw_len;
+    uint8_t *comp;
+    size_t comp_cap;
+    size_t comp_len;
+    uint32_t crc32;
+    bool is_final;
+    int state; /* 0=free, 1=queued, 2=done */
+    bool error;
+} gz_enc_slot;
+
+typedef struct {
+    gz_enc_slot *ring;
+    int ring_size;
+    int level;
+    int n_workers;
+    HANDLE *workers;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv_work;
+    CONDITION_VARIABLE cv_done;
+    size_t head;
+    size_t next_worker;
+    size_t tail;
+    bool stop;
+    volatile LONG abort_flag;
+    uint32_t total_crc;
+    uint64_t total_raw;
+    uint64_t chunks_written;
+} gz_enc_ctx;
+
+static DWORD WINAPI gz_enc_worker(LPVOID arg) {
+    gz_enc_ctx *ctx = (gz_enc_ctx *)arg;
+    struct libdeflate_compressor *c = libdeflate_alloc_compressor(ctx->level);
+    if (!c) {
+        InterlockedExchange(&ctx->abort_flag, 1);
+        EnterCriticalSection(&ctx->cs);
+        WakeAllConditionVariable(&ctx->cv_done);
+        LeaveCriticalSection(&ctx->cs);
+        return 0;
+    }
+
+    for (;;) {
+        size_t idx = 0;
+        EnterCriticalSection(&ctx->cs);
+        while (!ctx->stop && !farc_atomic_load_long(&ctx->abort_flag) && ctx->next_worker == ctx->tail) {
+            SleepConditionVariableCS(&ctx->cv_work, &ctx->cs, INFINITE);
+        }
+        if (farc_atomic_load_long(&ctx->abort_flag) || (ctx->stop && ctx->next_worker == ctx->tail)) {
+            LeaveCriticalSection(&ctx->cs);
+            break;
+        }
+        idx = ctx->next_worker++;
+        LeaveCriticalSection(&ctx->cs);
+
+        gz_enc_slot *s = &ctx->ring[idx % (size_t)ctx->ring_size];
+        s->crc32 = (s->raw_len > 0) ? libdeflate_crc32(0, s->raw, s->raw_len) : 0;
+        size_t csz = s->is_final
+            ? libdeflate_deflate_compress(c, s->raw, s->raw_len, s->comp, s->comp_cap)
+            : libdeflate_deflate_compress_sync(c, s->raw, s->raw_len, s->comp, s->comp_cap);
+        if (csz == 0) {
+            s->error = true;
+            InterlockedExchange(&ctx->abort_flag, 1);
+        } else {
+            s->comp_len = csz;
+            s->error = false;
+        }
+
+        EnterCriticalSection(&ctx->cs);
+        s->state = 2;
+        WakeAllConditionVariable(&ctx->cv_done);
+        LeaveCriticalSection(&ctx->cs);
+    }
+
+    libdeflate_free_compressor(c);
+    return 0;
+}
+
+static int gz_enc_init(gz_enc_ctx *ctx, farc_buf_writer *bw, int level, int threads) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->level = level;
+    ctx->n_workers = threads > 0 ? threads : 1;
+    ctx->ring_size = ctx->n_workers * 2;
+    if (ctx->ring_size < 4) ctx->ring_size = 4;
+
+    uint8_t hdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF };
+    hdr[8] = (level <= 1) ? 4 : (level >= 8 ? 2 : 0);
+    if (farc_bw_write(bw, hdr, 10) != 0) return -1;
+
+    ctx->ring = (gz_enc_slot *)calloc((size_t)ctx->ring_size, sizeof(gz_enc_slot));
+    ctx->workers = (HANDLE *)malloc((size_t)ctx->n_workers * sizeof(HANDLE));
+    if (!ctx->ring || !ctx->workers) {
+        free(ctx->ring); free(ctx->workers);
+        return -1;
+    }
+    size_t cbound = libdeflate_deflate_compress_bound(NULL, GZ_CHUNK_SIZE) + 16;
+    for (int i = 0; i < ctx->ring_size; i++) {
+        ctx->ring[i].raw = (uint8_t *)malloc(GZ_CHUNK_SIZE);
+        ctx->ring[i].comp = (uint8_t *)malloc(cbound);
+        ctx->ring[i].comp_cap = cbound;
+        if (!ctx->ring[i].raw || !ctx->ring[i].comp) {
+            for (int k = 0; k <= i; k++) { free(ctx->ring[k].raw); free(ctx->ring[k].comp); }
+            free(ctx->ring); free(ctx->workers);
+            return -1;
+        }
+    }
+
+    InitializeCriticalSection(&ctx->cs);
+    InitializeConditionVariable(&ctx->cv_work);
+    InitializeConditionVariable(&ctx->cv_done);
+    for (int i = 0; i < ctx->n_workers; i++) {
+        ctx->workers[i] = CreateThread(NULL, 0, gz_enc_worker, ctx, 0, NULL);
+    }
+    return 0;
+}
+
+static int gz_enc_drain(gz_enc_ctx *ctx, farc_buf_writer *bw, bool drain_all) {
+    int rc = 0;
+    for (;;) {
+        EnterCriticalSection(&ctx->cs);
+        if (ctx->head == ctx->tail) {
+            LeaveCriticalSection(&ctx->cs);
+            break;
+        }
+        gz_enc_slot *s = &ctx->ring[ctx->head % (size_t)ctx->ring_size];
+        if (!drain_all && s->state != 2 && (ctx->tail - ctx->head) < (size_t)ctx->ring_size) {
+            LeaveCriticalSection(&ctx->cs);
+            break;
+        }
+        while (s->state != 2 && !farc_atomic_load_long(&ctx->abort_flag)) {
+            SleepConditionVariableCS(&ctx->cv_done, &ctx->cs, INFINITE);
+        }
+        bool err = s->error || (farc_atomic_load_long(&ctx->abort_flag) != 0);
+        LeaveCriticalSection(&ctx->cs);
+
+        if (err) { rc = -1; break; }
+
+        if (farc_bw_write(bw, s->comp, s->comp_len) != 0) {
+            InterlockedExchange(&ctx->abort_flag, 1);
+            rc = -1;
+            break;
+        }
+        if (ctx->chunks_written == 0) {
+            ctx->total_crc = s->crc32;
+        } else if (s->raw_len > 0) {
+            ctx->total_crc = farc_crc32_combine(ctx->total_crc, s->crc32, s->raw_len);
+        }
+        ctx->total_raw += s->raw_len;
+        ctx->chunks_written++;
+
+        EnterCriticalSection(&ctx->cs);
+        s->state = 0;
+        s->raw_len = 0;
+        s->is_final = false;
+        ctx->head++;
+        LeaveCriticalSection(&ctx->cs);
+    }
+    return rc;
+}
+
+static int gz_enc_submit_current(gz_enc_ctx *ctx, farc_buf_writer *bw, bool is_final) {
+    gz_enc_slot *cur = &ctx->ring[ctx->tail % (size_t)ctx->ring_size];
+    if (!is_final && cur->raw_len == 0) return 0;
+
+    EnterCriticalSection(&ctx->cs);
+    cur->is_final = is_final;
+    cur->state = 1;
+    ctx->tail++;
+    WakeConditionVariable(&ctx->cv_work);
+    LeaveCriticalSection(&ctx->cs);
+
+    return gz_enc_drain(ctx, bw, false);
+}
+
+static int gz_enc_finish(gz_enc_ctx *ctx, farc_buf_writer *bw, bool had_error) {
+    int rc = had_error ? -1 : 0;
+    if (rc == 0) rc = gz_enc_submit_current(ctx, bw, true);
+    if (rc == 0) rc = gz_enc_drain(ctx, bw, true);
+
+    EnterCriticalSection(&ctx->cs);
+    ctx->stop = true;
+    WakeAllConditionVariable(&ctx->cv_work);
+    LeaveCriticalSection(&ctx->cs);
+
+    WaitForMultipleObjects((DWORD)ctx->n_workers, ctx->workers, TRUE, INFINITE);
+    for (int i = 0; i < ctx->n_workers; i++) CloseHandle(ctx->workers[i]);
+
+    if (rc == 0) {
+        uint8_t ftr[8];
+        farc_wr32(ftr + 0, ctx->total_crc);
+        farc_wr32(ftr + 4, (uint32_t)(ctx->total_raw & 0xFFFFFFFFULL));
+        if (farc_bw_write(bw, ftr, 8) != 0) rc = -1;
+    }
+
+    DeleteCriticalSection(&ctx->cs);
+    for (int i = 0; i < ctx->ring_size; i++) {
+        free(ctx->ring[i].raw);
+        free(ctx->ring[i].comp);
+    }
+    free(ctx->ring);
+    free(ctx->workers);
+    return rc;
+}
+
+/* =========================================================================
+ * UNIFIED STREAMING WRITER (Zstd MT / Seekable Zstd / Parallel Gzip / Raw TAR)
+ * ========================================================================= */
+
+typedef struct {
+    farc_tar_codec codec;
     bool seekable;
     ZSTD_CCtx *cctx;
     seek_enc_ctx seek;
+    gz_enc_ctx gz;
     farc_buf_writer bw;
     uint8_t *in_buf;
     size_t in_cap;
@@ -319,13 +533,26 @@ typedef struct {
     bool error;
 } zst_writer;
 
-static int zst_writer_init(zst_writer *zw, HANDLE hout, int level, int threads,
-                           uint64_t est_bytes, bool seekable) {
+static int zst_writer_init_ex(zst_writer *zw, HANDLE hout, int level, int threads,
+                              uint64_t est_bytes, bool seekable, farc_tar_codec codec) {
     memset(zw, 0, sizeof(*zw));
-    zw->seekable = seekable;
+    zw->codec = codec;
+    zw->seekable = (codec == FARC_TAR_ZSTD) && seekable;
     if (farc_bw_init(&zw->bw, hout, ZST_BW_BUF_SIZE) != 0) return -1;
 
-    if (seekable) {
+    if (codec == FARC_TAR_RAW) {
+        return 0;
+    }
+
+    if (codec == FARC_TAR_GZIP) {
+        if (gz_enc_init(&zw->gz, &zw->bw, level, threads) != 0) {
+            farc_bw_free(&zw->bw);
+            return -1;
+        }
+        return 0;
+    }
+
+    if (zw->seekable) {
         if (seek_enc_init(&zw->seek, level, threads) != 0) {
             farc_bw_free(&zw->bw);
             return -1;
@@ -401,6 +628,30 @@ static int zst_writer_write(zst_writer *zw, const void *data, size_t len) {
     if (zw->error) return -1;
     if (len == 0) return 0;
     const uint8_t *p = (const uint8_t *)data;
+
+    if (zw->codec == FARC_TAR_RAW) {
+        if (farc_bw_write(&zw->bw, p, len) != 0) { zw->error = true; return -1; }
+        return 0;
+    }
+
+    if (zw->codec == FARC_TAR_GZIP) {
+        while (len > 0) {
+            gz_enc_slot *cur = &zw->gz.ring[zw->gz.tail % (size_t)zw->gz.ring_size];
+            size_t space = GZ_CHUNK_SIZE - cur->raw_len;
+            size_t take = FARC_MIN(len, space);
+            memcpy(cur->raw + cur->raw_len, p, take);
+            cur->raw_len += take;
+            p += take;
+            len -= take;
+            if (cur->raw_len == GZ_CHUNK_SIZE) {
+                if (gz_enc_submit_current(&zw->gz, &zw->bw, false) != 0) {
+                    zw->error = true;
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
 
     if (zw->seekable) {
         while (len > 0) {
@@ -490,6 +741,47 @@ static DWORD WINAPI async_big_reader_proc(LPVOID arg) {
 }
 
 static int zst_writer_copy_from_handle(zst_writer *zw, HANDLE hf, uint64_t len) {
+    if (zw->codec == FARC_TAR_RAW) {
+        uint8_t *buf = (uint8_t *)malloc(ASYNC_CHUNK_SIZE);
+        if (!buf) { zw->error = true; return -1; }
+        int rc = 0;
+        while (len > 0) {
+            size_t want = (size_t)FARC_MIN(len, (uint64_t)ASYNC_CHUNK_SIZE);
+            size_t got = 0;
+            if (!farc_read_all(hf, buf, want, &got) || got == 0 ||
+                farc_bw_write(&zw->bw, buf, got) != 0) {
+                zw->error = true;
+                rc = -1;
+                break;
+            }
+            len -= got;
+        }
+        free(buf);
+        return rc;
+    }
+
+    if (zw->codec == FARC_TAR_GZIP) {
+        while (len > 0) {
+            gz_enc_slot *cur = &zw->gz.ring[zw->gz.tail % (size_t)zw->gz.ring_size];
+            size_t space = GZ_CHUNK_SIZE - cur->raw_len;
+            size_t want = (size_t)FARC_MIN(len, (uint64_t)space);
+            size_t got = 0;
+            if (!farc_read_all(hf, cur->raw + cur->raw_len, want, &got) || got == 0) {
+                zw->error = true;
+                return -1;
+            }
+            cur->raw_len += got;
+            len -= got;
+            if (cur->raw_len == GZ_CHUNK_SIZE) {
+                if (gz_enc_submit_current(&zw->gz, &zw->bw, false) != 0) {
+                    zw->error = true;
+                    return -1;
+                }
+            }
+        }
+        return 0;
+    }
+
     if (zw->seekable) {
         while (len > 0) {
             seek_enc_slot *cur = &zw->seek.ring[zw->seek.tail % (size_t)zw->seek.ring_size];
@@ -584,6 +876,17 @@ static int zst_writer_copy_from_handle(zst_writer *zw, HANDLE hf, uint64_t len) 
 
 static int zst_writer_finish(zst_writer *zw) {
     int rc = 0;
+    if (zw->codec == FARC_TAR_RAW) {
+        rc = zw->error ? -1 : farc_bw_flush(&zw->bw);
+        farc_bw_free(&zw->bw);
+        return rc;
+    }
+    if (zw->codec == FARC_TAR_GZIP) {
+        rc = gz_enc_finish(&zw->gz, &zw->bw, zw->error);
+        if (rc == 0) rc = farc_bw_flush(&zw->bw);
+        farc_bw_free(&zw->bw);
+        return rc;
+    }
     if (zw->seekable) {
         rc = seek_enc_finish(&zw->seek, &zw->bw, zw->error);
         if (rc == 0) rc = farc_bw_flush(&zw->bw);
@@ -1001,10 +1304,90 @@ static int small_pool_finish(small_write_pool *p) {
 }
 
 /* =========================================================================
- * UNIFIED ZSTD READER (auto-detects Seekable Zstd for parallel decode!)
+ * UNIFIED STREAM READER (Zstd / Seekable Zstd / Capped Multi-Member Gzip / Raw TAR)
  * ========================================================================= */
 
+static int gzip_decompress_all_capped(const uint8_t *in, size_t in_size,
+                                      uint8_t **out_buf_ret, size_t *out_len_ret) {
+    *out_buf_ret = NULL;
+    *out_len_ret = 0;
+    if (!in || in_size < 18 || in[0] != 0x1F || in[1] != 0x8B) {
+        farc_set_error("not a valid gzip stream");
+        fprintf(stderr, "farc: not a valid gzip stream\n");
+        return -1;
+    }
+
+    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+    if (!d) return -1;
+
+    uint32_t isize_hint = farc_rd32(in + in_size - 4);
+    uint64_t smart_cap = FARC_MAX((uint64_t)in_size * 4ULL, 256ULL * 1024ULL);
+    if (isize_hint > 0 && (uint64_t)isize_hint <= GZIP_INMEM_MAX_BYTES &&
+        (uint64_t)isize_hint <= FARC_MAX((uint64_t)in_size * 16ULL, 4ULL * 1024ULL * 1024ULL)) {
+        smart_cap = (uint64_t)isize_hint + 64ULL;
+    }
+    if (smart_cap > GZIP_INMEM_MAX_BYTES) smart_cap = GZIP_INMEM_MAX_BYTES;
+    size_t cap = (size_t)smart_cap;
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!out) {
+        libdeflate_free_decompressor(d);
+        return -1;
+    }
+
+    size_t in_off = 0;
+    size_t out_len = 0;
+    int rc = 0;
+    while (in_off < in_size) {
+        size_t consumed = 0, produced = 0;
+        enum libdeflate_result res = libdeflate_gzip_decompress_ex(
+            d, in + in_off, in_size - in_off,
+            out + out_len, cap - out_len, &consumed, &produced);
+        if (res == LIBDEFLATE_SUCCESS) {
+            if (consumed == 0) {
+                farc_set_error("corrupt gzip stream (zero-length member)");
+                fprintf(stderr, "farc: corrupt gzip stream\n");
+                rc = -1;
+                break;
+            }
+            in_off += consumed;
+            out_len += produced;
+        } else if (res == LIBDEFLATE_INSUFFICIENT_SPACE) {
+            if (cap >= (size_t)GZIP_INMEM_MAX_BYTES) {
+                farc_set_error("gzip uncompressed size exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)");
+                fprintf(stderr, "farc: gzip uncompressed size exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)\n");
+                rc = -1;
+                break;
+            }
+            size_t ncap = (cap > (size_t)(GZIP_INMEM_MAX_BYTES / 2ULL))
+                ? (size_t)GZIP_INMEM_MAX_BYTES : (cap * 2);
+            uint8_t *nb = (uint8_t *)realloc(out, ncap);
+            if (!nb) {
+                farc_set_error("out of memory while decompressing gzip stream");
+                rc = -1;
+                break;
+            }
+            out = nb;
+            cap = ncap;
+        } else {
+            farc_set_error("corrupt or invalid gzip stream");
+            fprintf(stderr, "farc: corrupt or invalid gzip stream\n");
+            rc = -1;
+            break;
+        }
+    }
+
+    libdeflate_free_decompressor(d);
+    if (rc != 0) {
+        free(out);
+        return -1;
+    }
+    *out_buf_ret = out;
+    *out_len_ret = out_len;
+    return 0;
+}
+
 typedef struct {
+    farc_tar_codec codec;
     HANDLE hin;
     HANDLE hmap;
     const uint8_t *mmap_base;
@@ -1013,10 +1396,13 @@ typedef struct {
     bool parallel_seek;
     seek_dec_ctx seek_dec;
     ZSTD_DCtx *dctx;
+    uint8_t *gz_buf;
+    size_t gz_len;
+    bool gz_served;
     uint8_t *in_buf;
     size_t in_cap;
     ZSTD_inBuffer zin;
-    uint8_t *out_buf; /* points to owned buffer OR active seek_dec ring slot */
+    uint8_t *out_buf; /* owned buffer (ZSTD), gz_buf (GZIP), mmap/in_buf view (RAW), or seek slot */
     size_t out_cap;
     size_t out_pos;
     size_t out_len;
@@ -1024,31 +1410,85 @@ typedef struct {
     bool error;
 } zst_reader;
 
-static int zst_reader_init(zst_reader *zr, HANDLE hin, int threads) {
+static int zst_reader_init_ex(zst_reader *zr, HANDLE hin, int threads, farc_tar_codec codec) {
     memset(zr, 0, sizeof(*zr));
+    zr->codec = codec;
     zr->hin = hin;
 
     LARGE_INTEGER fsz;
-    if (GetFileSizeEx(hin, &fsz) && fsz.QuadPart > 0 && (uint64_t)fsz.QuadPart <= (1ULL << 34)) {
+    bool has_size = GetFileSizeEx(hin, &fsz) != 0;
+
+    if (codec == FARC_TAR_GZIP) {
+        if (!has_size || fsz.QuadPart < 18) {
+            farc_set_error("not a valid gzip stream");
+            fprintf(stderr, "farc: not a valid gzip stream\n");
+            return -1;
+        }
+        if ((uint64_t)fsz.QuadPart > GZIP_INMEM_MAX_BYTES) {
+            farc_set_error("gzip file exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)");
+            fprintf(stderr, "farc: gzip file exceeds 512 MB in-memory limit\n");
+            return -1;
+        }
+        size_t in_sz = (size_t)fsz.QuadPart;
+        const uint8_t *src = NULL;
+        uint8_t *tmp_in = NULL;
+        zr->hmap = CreateFileMappingW(hin, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (zr->hmap) {
+            zr->mmap_base = (const uint8_t *)MapViewOfFile(zr->hmap, FILE_MAP_READ, 0, 0, 0);
+            if (zr->mmap_base) {
+                zr->mmap_size = (uint64_t)in_sz;
+                src = zr->mmap_base;
+            } else {
+                CloseHandle(zr->hmap);
+                zr->hmap = NULL;
+            }
+        }
+        if (!src) {
+            tmp_in = (uint8_t *)malloc(in_sz);
+            size_t got = 0;
+            if (!tmp_in || !farc_read_all(hin, tmp_in, in_sz, &got) || got != in_sz) {
+                free(tmp_in);
+                return -1;
+            }
+            src = tmp_in;
+        }
+        int rc = gzip_decompress_all_capped(src, in_sz, &zr->gz_buf, &zr->gz_len);
+        free(tmp_in);
+        if (zr->mmap_base) { UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL; }
+        if (zr->hmap) { CloseHandle(zr->hmap); zr->hmap = NULL; }
+        return rc;
+    }
+
+    if (has_size && fsz.QuadPart > 0 && (uint64_t)fsz.QuadPart <= (1ULL << 34)) {
         zr->hmap = CreateFileMappingW(hin, NULL, PAGE_READONLY, 0, 0, NULL);
         if (zr->hmap) {
             zr->mmap_base = (const uint8_t *)MapViewOfFile(zr->hmap, FILE_MAP_READ, 0, 0, 0);
             if (zr->mmap_base) {
                 zr->mmap_size = (uint64_t)fsz.QuadPart;
-                /* Auto-detect official Zstd Seekable Format -> parallel decode! */
-                seek_table st;
-                if (threads > 1 && seek_table_parse(zr->mmap_base, zr->mmap_size, &st)) {
-                    if (st.num_frames >= 2 && seek_dec_start(&zr->seek_dec, zr->mmap_base, &st, threads)) {
-                        zr->parallel_seek = true;
-                        return 0;
+                if (codec == FARC_TAR_ZSTD) {
+                    /* Auto-detect official Zstd Seekable Format -> parallel decode! */
+                    seek_table st;
+                    if (threads > 1 && seek_table_parse(zr->mmap_base, zr->mmap_size, &st)) {
+                        if (st.num_frames >= 2 && seek_dec_start(&zr->seek_dec, zr->mmap_base, &st, threads)) {
+                            zr->parallel_seek = true;
+                            return 0;
+                        }
+                        seek_table_free(&st);
                     }
-                    seek_table_free(&st);
                 }
             } else {
                 CloseHandle(zr->hmap);
                 zr->hmap = NULL;
             }
         }
+    }
+
+    if (codec == FARC_TAR_RAW) {
+        if (zr->mmap_base) return 0;
+        zr->in_cap = ZST_DEC_OUT_SIZE;
+        zr->in_buf = (uint8_t *)malloc(zr->in_cap);
+        if (!zr->in_buf) return -1;
+        return 0;
     }
 
     zr->dctx = ZSTD_createDCtx();
@@ -1083,7 +1523,11 @@ static int zst_reader_init(zst_reader *zr, HANDLE hin, int threads) {
 }
 
 static void zst_reader_free(zst_reader *zr) {
-    if (zr->parallel_seek) {
+    if (zr->codec == FARC_TAR_GZIP) {
+        free(zr->gz_buf);
+    } else if (zr->codec == FARC_TAR_RAW) {
+        free(zr->in_buf);
+    } else if (zr->parallel_seek) {
         seek_dec_stop(&zr->seek_dec);
     } else {
         free(zr->out_buf);
@@ -1095,6 +1539,40 @@ static void zst_reader_free(zst_reader *zr) {
 }
 
 static int zst_reader_refill(zst_reader *zr) {
+    if (zr->codec == FARC_TAR_GZIP) {
+        if (zr->gz_served || zr->gz_len == 0) {
+            zr->out_pos = zr->out_len = 0;
+            return 0;
+        }
+        zr->gz_served = true;
+        zr->out_buf = zr->gz_buf;
+        zr->out_pos = 0;
+        zr->out_len = zr->gz_len;
+        return 1;
+    }
+
+    if (zr->codec == FARC_TAR_RAW) {
+        zr->out_pos = 0;
+        zr->out_len = 0;
+        if (zr->mmap_base) {
+            if (zr->mmap_off >= zr->mmap_size) return 0;
+            size_t chunk = (size_t)FARC_MIN(zr->mmap_size - zr->mmap_off, (uint64_t)(16U * 1024U * 1024U));
+            zr->out_buf = (uint8_t *)(uintptr_t)(zr->mmap_base + zr->mmap_off);
+            zr->out_len = chunk;
+            zr->mmap_off += chunk;
+            return 1;
+        }
+        DWORD got = 0;
+        if (!ReadFile(zr->hin, zr->in_buf, (DWORD)zr->in_cap, &got, NULL)) {
+            zr->error = true;
+            return -1;
+        }
+        if (got == 0) return 0;
+        zr->out_buf = zr->in_buf;
+        zr->out_len = got;
+        return 1;
+    }
+
     if (zr->parallel_seek) {
         seek_dec_ctx *ctx = &zr->seek_dec;
         if (ctx->held_active) {
@@ -1171,7 +1649,7 @@ static int zst_reader_refill(zst_reader *zr) {
 
 static int zst_reader_decode_into(zst_reader *zr, uint8_t *dst, size_t dst_cap, size_t *out_got) {
     *out_got = 0;
-    if (zr->parallel_seek) {
+    if (zr->parallel_seek || zr->codec != FARC_TAR_ZSTD) {
         if (zr->out_pos >= zr->out_len) {
             int r = zst_reader_refill(zr);
             if (r <= 0) return r;
@@ -1571,14 +2049,23 @@ static DWORD WINAPI prefetch_reader_worker(LPVOID arg) {
 }
 
 /* =========================================================================
- * TAR.ZST CREATE / EXTRACT / TEST / LIST / CAT / GREP
+ * TAR (.tar.zst / .tar.gz / .tar) CREATE / EXTRACT / TEST / LIST / CAT / GREP
  * ========================================================================= */
 
-int farc_tarzst_create(const char *archive_path, const farc_file_list *files, const farc_opts *opts) {
+int farc_tar_create_ex(const char *archive_path, const farc_file_list *files,
+                       const farc_opts *opts, farc_tar_codec codec) {
     int threads = opts->threads > 0 ? opts->threads : farc_get_cpu_count();
-    int level = opts->level >= 0 ? opts->level : 3;
-    if (level < 1) level = 1;
-    if (level > 19) level = 19;
+    int level = opts->level;
+    if (codec == FARC_TAR_GZIP) {
+        if (level < 0) level = 6;
+        if (level > 12) level = 12;
+    } else if (codec == FARC_TAR_ZSTD) {
+        if (level < 0) level = 3;
+        if (level < 1) level = 1;
+        if (level > 19) level = 19;
+    } else {
+        level = 0;
+    }
 
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
@@ -1586,14 +2073,16 @@ int farc_tarzst_create(const char *archive_path, const farc_file_list *files, co
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
     if (hout == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        farc_set_error("cannot create '%s' (err=%lu)", archive_path, (unsigned long)err);
         fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
-                archive_path, (unsigned long)GetLastError());
+                archive_path, (unsigned long)err);
         return -1;
     }
 
     uint64_t est_tar_bytes = files->total_bytes + (uint64_t)files->count * 1024ULL;
     zst_writer zw;
-    if (zst_writer_init(&zw, hout, level, threads, est_tar_bytes, opts->seekable != 0) != 0) {
+    if (zst_writer_init_ex(&zw, hout, level, threads, est_tar_bytes, opts->seekable != 0, codec) != 0) {
         CloseHandle(hout);
         return -1;
     }
@@ -1743,28 +2232,40 @@ typedef enum {
 } tar_walk_op;
 
 static int tarzst_walk(const char *archive_path, const char *out_dir,
-                       const char *arg_str, const farc_opts *opts, tar_walk_op op) {
+                       const char *arg_str, const farc_opts *opts,
+                       tar_walk_op op, farc_tar_codec codec) {
     double t0 = farc_now_sec();
+    bool json_mode = opts && opts->json_mode != 0;
+    const char *fmt_str = (codec == FARC_TAR_GZIP) ? "tar.gz"
+                        : (codec == FARC_TAR_RAW)  ? "tar" : "tar.zst";
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
     HANDLE hin = CreateFileW(warc, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
     if (hin == INVALID_HANDLE_VALUE) {
-        if (!opts || !opts->json_mode)
-            fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n", archive_path, (unsigned long)GetLastError());
+        DWORD err = GetLastError();
+        farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)err);
+        if (json_mode && (op == TAR_OP_LIST || op == TAR_OP_CAT || op == TAR_OP_GREP)) {
+            farc_emit_json_error("cannot open archive");
+        } else if (!json_mode) {
+            fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n", archive_path, (unsigned long)err);
+        }
         return -1;
     }
 
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
     zst_reader zr;
-    if (zst_reader_init(&zr, hin, threads) != 0) {
+    if (zst_reader_init_ex(&zr, hin, threads, codec) != 0) {
+        if (json_mode && (op == TAR_OP_LIST || op == TAR_OP_CAT || op == TAR_OP_GREP)) {
+            farc_emit_json_error("failed to read compressed stream");
+        }
         CloseHandle(hin);
         return -1;
     }
 
-    bool json_mode = opts && opts->json_mode != 0;
     size_t max_lim = opts ? opts->max_matches : 0;
+    const char *glob = (opts && opts->glob_filter && opts->glob_filter[0]) ? opts->glob_filter : NULL;
 
     farc_dir_cache dcache;
     farc_dir_cache_init(&dcache);
@@ -1788,7 +2289,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
 
     if (op == TAR_OP_LIST) {
         if (json_mode) {
-            fputs("{\"ok\":true,\"format\":\"tar.zst\",\"seekable\":", stdout);
+            fprintf(stdout, "{\"ok\":true,\"format\":\"%s\",\"seekable\":", fmt_str);
             fputs(zr.parallel_seek ? "true" : "false", stdout);
             fputs(",\"archive\":", stdout);
             farc_json_print_str(stdout, archive_path);
@@ -1798,7 +2299,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
             printf("---- ------------  ------------------------------\n");
         }
     } else if (op == TAR_OP_GREP && json_mode) {
-        fputs("{\"ok\":true,\"format\":\"tar.zst\",\"seekable\":", stdout);
+        fprintf(stdout, "{\"ok\":true,\"format\":\"%s\",\"seekable\":", fmt_str);
         fputs(zr.parallel_seek ? "true" : "false", stdout);
         fputs(",\"archive\":", stdout);
         farc_json_print_str(stdout, archive_path);
@@ -1836,6 +2337,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
             break;
         }
         if (!tar_verify_checksum(hdr)) {
+            farc_set_error("invalid TAR header checksum");
             if (!json_mode) fprintf(stderr, "farc: invalid TAR header checksum\n");
             rc = -1;
             break;
@@ -1890,34 +2392,39 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
         bool is_dir = (typeflag == '5') || (name[0] && name[strlen(name) - 1] == '/');
         bool is_reg = (typeflag == '0' || typeflag == '\0') && !is_dir;
 
-        entry_count++;
-        total_raw += is_reg ? size : 0;
-
         if (op == TAR_OP_LIST) {
-            if (max_lim == 0 || shown_count < max_lim) {
-                if (json_mode) {
-                    if (shown_count > 0) fputc(',', stdout);
-                    fputs("{\"name\":", stdout);
-                    farc_json_print_str(stdout, name);
-                    fprintf(stdout, ",\"is_dir\":%s,\"size\":%llu}",
-                            is_dir ? "true" : "false",
-                            (unsigned long long)(is_reg ? size : 0));
+            if (!glob || farc_entry_matches_glob(name, glob)) {
+                entry_count++;
+                total_raw += is_reg ? size : 0;
+                if (max_lim == 0 || shown_count < max_lim) {
+                    if (json_mode) {
+                        if (shown_count > 0) fputc(',', stdout);
+                        fputs("{\"name\":", stdout);
+                        farc_json_print_str(stdout, name);
+                        fprintf(stdout, ",\"is_dir\":%s,\"size\":%llu}",
+                                is_dir ? "true" : "false",
+                                (unsigned long long)(is_reg ? size : 0));
+                    } else {
+                        printf("%-4s %12llu  %s\n",
+                               is_dir ? "DIR" : (is_reg ? "FILE" : "OTH"),
+                               (unsigned long long)(is_reg ? size : 0), name);
+                    }
+                    shown_count++;
                 } else {
-                    printf("%-4s %12llu  %s\n",
-                           is_dir ? "DIR" : (is_reg ? "FILE" : "OTH"),
-                           (unsigned long long)(is_reg ? size : 0), name);
+                    truncated = true;
                 }
-                shown_count++;
-            } else {
-                truncated = true;
             }
             if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
         } else if (op == TAR_OP_TEST) {
+            entry_count++;
+            total_raw += is_reg ? size : 0;
             if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
         } else if (op == TAR_OP_CAT) {
             if (is_reg && farc_arc_path_match(name, arg_str)) {
                 if (size > (512ULL * 1024ULL * 1024ULL)) {
-                    if (!json_mode) fprintf(stderr, "farc: entry '%s' exceeds 512 MB in-memory cat limit\n", name);
+                    farc_set_error("entry '%s' exceeds 512 MB in-memory cat limit", name);
+                    if (json_mode) farc_emit_json_error("entry exceeds 512 MB in-memory cat limit");
+                    else fprintf(stderr, "farc: entry '%s' exceeds 512 MB in-memory cat limit\n", name);
                     rc = -1;
                     break;
                 }
@@ -1937,7 +2444,8 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                 if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
             }
         } else if (op == TAR_OP_GREP) {
-            if (is_reg && size > 0 && !truncated && size <= (256ULL * 1024ULL * 1024ULL)) {
+            if (is_reg && size > 0 && !truncated && size <= (256ULL * 1024ULL * 1024ULL) &&
+                (!glob || farc_entry_matches_glob(name, glob))) {
                 uint8_t *buf = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)size,
                                                        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (!buf || zst_reader_read_exact(&zr, buf, (size_t)size, NULL) != 0 ||
@@ -1991,9 +2499,13 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
             }
         } else {
             /* TAR_OP_EXTRACT */
+            if (glob && (is_dir || !farc_entry_matches_glob(name, glob))) {
+                if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
+            } else {
             char safe_rel[4096];
             if (!farc_sanitize_arc_path(name, safe_rel, sizeof(safe_rel))) {
                 if (!is_dir) {
+                    farc_set_error("unsafe TAR path rejected: '%s'", name);
                     if (!json_mode) fprintf(stderr, "farc: unsafe TAR path rejected: '%s'\n", name);
                     rc = -1;
                 } else if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
@@ -2068,6 +2580,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                     free(out_path);
                 }
             }
+            }
         }
 
         free(pax_path); pax_path = NULL;
@@ -2113,32 +2626,63 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
     return rc;
 }
 
+int farc_tar_extract_ex(const char *archive_path, const char *out_dir,
+                        const farc_opts *opts, bool test_only, farc_tar_codec codec) {
+    return tarzst_walk(archive_path, out_dir, NULL, opts,
+                       test_only ? TAR_OP_TEST : TAR_OP_EXTRACT, codec);
+}
+
+int farc_tar_list_ex(const char *archive_path, const farc_opts *opts, farc_tar_codec codec) {
+    return tarzst_walk(archive_path, NULL, NULL, opts, TAR_OP_LIST, codec);
+}
+
+int farc_tar_cat_ex(const char *archive_path, const char *entry_path,
+                    const farc_opts *opts, farc_tar_codec codec) {
+    return tarzst_walk(archive_path, NULL, entry_path, opts, TAR_OP_CAT, codec);
+}
+
+int farc_tar_grep_ex(const char *archive_path, const char *pattern,
+                     const farc_opts *opts, farc_tar_codec codec) {
+    return tarzst_walk(archive_path, NULL, pattern, opts, TAR_OP_GREP, codec);
+}
+
+int farc_tarzst_create(const char *archive_path, const farc_file_list *files, const farc_opts *opts) {
+    return farc_tar_create_ex(archive_path, files, opts, FARC_TAR_ZSTD);
+}
+
 int farc_tarzst_extract(const char *archive_path, const char *out_dir,
                         const farc_opts *opts, bool test_only) {
-    return tarzst_walk(archive_path, out_dir, NULL, opts, test_only ? TAR_OP_TEST : TAR_OP_EXTRACT);
+    return farc_tar_extract_ex(archive_path, out_dir, opts, test_only, FARC_TAR_ZSTD);
 }
 
 int farc_tarzst_list(const char *archive_path, const farc_opts *opts) {
-    return tarzst_walk(archive_path, NULL, NULL, opts, TAR_OP_LIST);
+    return farc_tar_list_ex(archive_path, opts, FARC_TAR_ZSTD);
 }
 
 int farc_tarzst_cat(const char *archive_path, const char *entry_path, const farc_opts *opts) {
-    return tarzst_walk(archive_path, NULL, entry_path, opts, TAR_OP_CAT);
+    return farc_tar_cat_ex(archive_path, entry_path, opts, FARC_TAR_ZSTD);
 }
 
 int farc_tarzst_grep(const char *archive_path, const char *pattern, const farc_opts *opts) {
-    return tarzst_walk(archive_path, NULL, pattern, opts, TAR_OP_GREP);
+    return farc_tar_grep_ex(archive_path, pattern, opts, FARC_TAR_ZSTD);
 }
 
 /* =========================================================================
- * SINGLE-FILE .ZST COMPRESS / DECOMPRESS / CAT / PARALLEL SEEKABLE GREP
+ * SINGLE-FILE .ZST / .GZ COMPRESS / DECOMPRESS / CAT / GREP
  * ========================================================================= */
 
-int farc_zst_compress_file(const char *archive_path, const char *input_path, const farc_opts *opts) {
+static int single_file_compress(const char *archive_path, const char *input_path,
+                                const farc_opts *opts, farc_tar_codec codec) {
     int threads = opts->threads > 0 ? opts->threads : farc_get_cpu_count();
-    int level = opts->level >= 0 ? opts->level : 3;
-    if (level < 1) level = 1;
-    if (level > 19) level = 19;
+    int level = opts->level;
+    if (codec == FARC_TAR_GZIP) {
+        if (level < 0) level = 6;
+        if (level > 12) level = 12;
+    } else {
+        if (level < 0) level = 3;
+        if (level < 1) level = 1;
+        if (level > 19) level = 19;
+    }
 
     wchar_t *win = farc_utf8_to_wide_path(input_path);
     wchar_t *wout = farc_utf8_to_wide_path(archive_path);
@@ -2147,22 +2691,30 @@ int farc_zst_compress_file(const char *archive_path, const char *input_path, con
     HANDLE hin = CreateFileW(win, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(win);
-    if (hin == INVALID_HANDLE_VALUE) { free(wout); return -1; }
+    if (hin == INVALID_HANDLE_VALUE) {
+        farc_set_error("cannot open '%s' (err=%lu)", input_path, (unsigned long)GetLastError());
+        free(wout);
+        return -1;
+    }
     HANDLE hout = CreateFileW(wout, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(wout);
-    if (hout == INVALID_HANDLE_VALUE) { CloseHandle(hin); return -1; }
+    if (hout == INVALID_HANDLE_VALUE) {
+        farc_set_error("cannot create '%s' (err=%lu)", archive_path, (unsigned long)GetLastError());
+        CloseHandle(hin);
+        return -1;
+    }
 
     LARGE_INTEGER fsz_li;
     GetFileSizeEx(hin, &fsz_li);
     uint64_t fsz = (uint64_t)fsz_li.QuadPart;
 
     zst_writer zw;
-    if (zst_writer_init(&zw, hout, level, threads, fsz, opts->seekable != 0) != 0) {
+    if (zst_writer_init_ex(&zw, hout, level, threads, fsz, opts->seekable != 0, codec) != 0) {
         CloseHandle(hin); CloseHandle(hout);
         return -1;
     }
-    if (!opts->seekable) ZSTD_CCtx_setPledgedSrcSize(zw.cctx, fsz);
+    if (codec == FARC_TAR_ZSTD && !opts->seekable) ZSTD_CCtx_setPledgedSrcSize(zw.cctx, fsz);
 
     int rc = zst_writer_copy_from_handle(&zw, hin, fsz);
     int frc = zst_writer_finish(&zw);
@@ -2171,15 +2723,18 @@ int farc_zst_compress_file(const char *archive_path, const char *input_path, con
     return (rc == 0 && frc == 0) ? 0 : -1;
 }
 
-int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
-                             const farc_opts *opts, bool test_only) {
+static int single_file_decompress(const char *archive_path, const char *out_dir,
+                                  const farc_opts *opts, bool test_only, farc_tar_codec codec) {
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
     HANDLE hin = CreateFileW(warc, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
-    if (hin == INVALID_HANDLE_VALUE) return -1;
+    if (hin == INVALID_HANDLE_VALUE) {
+        farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)GetLastError());
+        return -1;
+    }
 
     HANDLE hout = INVALID_HANDLE_VALUE;
     wchar_t *wout = NULL;
@@ -2187,7 +2742,8 @@ int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
         const char *base = archive_path;
         for (const char *p = archive_path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
         size_t blen = strlen(base);
-        if (blen > 4 && _stricmp(base + blen - 4, ".zst") == 0) blen -= 4;
+        if (codec == FARC_TAR_GZIP && blen > 3 && _stricmp(base + blen - 3, ".gz") == 0) blen -= 3;
+        else if (codec == FARC_TAR_ZSTD && blen > 4 && _stricmp(base + blen - 4, ".zst") == 0) blen -= 4;
         char *fname = farc_strndup(base, blen);
         char safe_fname[4096];
         bool ok_name = fname && farc_sanitize_arc_path(fname, safe_fname, sizeof(safe_fname));
@@ -2211,7 +2767,7 @@ int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
     }
 
     zst_reader zr;
-    if (zst_reader_init(&zr, hin, threads) != 0) {
+    if (zst_reader_init_ex(&zr, hin, threads, codec) != 0) {
         if (hout != INVALID_HANDLE_VALUE) { CloseHandle(hout); if (wout) DeleteFileW(wout); }
         free(wout);
         CloseHandle(hin);
@@ -2252,22 +2808,30 @@ int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
     return rc;
 }
 
-int farc_zst_cat_file(const char *archive_path, const farc_opts *opts) {
+static int single_file_cat(const char *archive_path, const farc_opts *opts, farc_tar_codec codec) {
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
+    bool json_mode = opts && opts->json_mode != 0;
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
     HANDLE hin = CreateFileW(warc, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
-    if (hin == INVALID_HANDLE_VALUE) return -1;
+    if (hin == INVALID_HANDLE_VALUE) {
+        farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)GetLastError());
+        if (json_mode) farc_emit_json_error("cannot open file");
+        return -1;
+    }
 
     zst_reader zr;
-    if (zst_reader_init(&zr, hin, threads) != 0) { CloseHandle(hin); return -1; }
+    if (zst_reader_init_ex(&zr, hin, threads, codec) != 0) {
+        if (json_mode) farc_emit_json_error("failed to read compressed file");
+        CloseHandle(hin);
+        return -1;
+    }
 
     /* Stream line-by-line (or accumulate for JSON) without ever touching disk! */
     uint64_t lstart = opts && opts->line_start > 0 ? opts->line_start : 1;
     uint64_t lend   = opts ? opts->line_end : 0;
-    bool json_mode  = opts && opts->json_mode != 0;
 
     if (json_mode) {
         size_t cap = 64 * 1024, len = 0;
@@ -2340,27 +2904,37 @@ int farc_zst_cat_file(const char *archive_path, const farc_opts *opts) {
     return rc;
 }
 
-int farc_zst_grep_file(const char *archive_path, const char *pattern, const farc_opts *opts) {
+static int single_file_grep(const char *archive_path, const char *pattern,
+                            const farc_opts *opts, farc_tar_codec codec) {
     double t0 = farc_now_sec();
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
+    bool json_mode = opts && opts->json_mode != 0;
+    const char *fmt_str = (codec == FARC_TAR_GZIP) ? "gz" : "zst";
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
     HANDLE hin = CreateFileW(warc, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                              NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
-    if (hin == INVALID_HANDLE_VALUE) return -1;
+    if (hin == INVALID_HANDLE_VALUE) {
+        farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)GetLastError());
+        if (json_mode) farc_emit_json_error("cannot open file");
+        return -1;
+    }
 
     zst_reader zr;
-    if (zst_reader_init(&zr, hin, threads) != 0) { CloseHandle(hin); return -1; }
+    if (zst_reader_init_ex(&zr, hin, threads, codec) != 0) {
+        if (json_mode) farc_emit_json_error("failed to read compressed file");
+        CloseHandle(hin);
+        return -1;
+    }
 
-    bool json_mode = opts && opts->json_mode != 0;
     bool ignore_case = opts && opts->ignore_case != 0;
     size_t max_lim = opts ? opts->max_matches : 0;
     const uint8_t *needle = (const uint8_t *)pattern;
     size_t needle_len = strlen(pattern);
 
     if (json_mode) {
-        fputs("{\"ok\":true,\"format\":\"zst\",\"seekable\":", stdout);
+        fprintf(stdout, "{\"ok\":true,\"format\":\"%s\",\"seekable\":", fmt_str);
         fputs(zr.parallel_seek ? "true" : "false", stdout);
         fputs(",\"archive\":", stdout);
         farc_json_print_str(stdout, archive_path);
@@ -2493,4 +3067,32 @@ int farc_zst_grep_file(const char *archive_path, const char *pattern, const farc
     zst_reader_free(&zr);
     CloseHandle(hin);
     return rc;
+}
+
+int farc_zst_compress_file(const char *archive_path, const char *input_path, const farc_opts *opts) {
+    return single_file_compress(archive_path, input_path, opts, FARC_TAR_ZSTD);
+}
+int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
+                             const farc_opts *opts, bool test_only) {
+    return single_file_decompress(archive_path, out_dir, opts, test_only, FARC_TAR_ZSTD);
+}
+int farc_zst_cat_file(const char *archive_path, const farc_opts *opts) {
+    return single_file_cat(archive_path, opts, FARC_TAR_ZSTD);
+}
+int farc_zst_grep_file(const char *archive_path, const char *pattern, const farc_opts *opts) {
+    return single_file_grep(archive_path, pattern, opts, FARC_TAR_ZSTD);
+}
+
+int farc_gz_compress_file(const char *archive_path, const char *input_path, const farc_opts *opts) {
+    return single_file_compress(archive_path, input_path, opts, FARC_TAR_GZIP);
+}
+int farc_gz_decompress_file(const char *archive_path, const char *out_dir,
+                            const farc_opts *opts, bool test_only) {
+    return single_file_decompress(archive_path, out_dir, opts, test_only, FARC_TAR_GZIP);
+}
+int farc_gz_cat_file(const char *archive_path, const farc_opts *opts) {
+    return single_file_cat(archive_path, opts, FARC_TAR_GZIP);
+}
+int farc_gz_grep_file(const char *archive_path, const char *pattern, const farc_opts *opts) {
+    return single_file_grep(archive_path, pattern, opts, FARC_TAR_GZIP);
 }

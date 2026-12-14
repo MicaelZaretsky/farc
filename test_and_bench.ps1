@@ -731,8 +731,138 @@ if (!$SkipTests) {
         Write-Host "  [PASS] Replayed $($reproFiles.Count) binary libFuzzer crash reproducers (l + t, 0 crashes)" -ForegroundColor Green
     }
 
+    # 19. v1.1 Formats (.tar.gz / .tgz / .gz / .tar), PK Magic, --glob & Strict Agent Ergonomics
+    # 19a. Parallel .tar.gz creation, bidirectional interop (farc <-> tar.exe & 7-Zip), cat & grep
+    $tgzArc = "$work\farc_test.tar.gz"
+    & $farc a -q -t 8 $tgzArc $src
+    if ($LASTEXITCODE -ne 0) { throw "farc .tar.gz pack failed" }
+    $tgzExtF = "$work\ext_tgz_farc"
+    & $farc x -q -t 8 $tgzArc -o $tgzExtF
+    Assert-TreeEqual $src "$tgzExtF\corpus" "farc .tar.gz -> farc extract"
+    $tgzExtTar = "$work\ext_tgz_bsdtar"
+    New-Item -ItemType Directory -Force -Path $tgzExtTar | Out-Null
+    & $bsdtar -xzf $tgzArc -C $tgzExtTar
+    if ($LASTEXITCODE -ne 0) { throw "Windows tar.exe failed on farc .tar.gz" }
+    Assert-TreeEqual $src "$tgzExtTar\corpus" "farc .tar.gz -> Windows tar.exe extract"
+    & $sevenz t $tgzArc | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7-Zip failed integrity check on farc .tar.gz" }
+    $bsdtarTgz = "$work\bsdtar_made.tgz"
+    & $bsdtar -czf $bsdtarTgz -C $work corpus
+    $tgzExtFromTar = "$work\ext_tgz_from_bsdtar"
+    & $farc x -q $bsdtarTgz -o $tgzExtFromTar
+    Assert-TreeEqual $src "$tgzExtFromTar\corpus" "Windows tar.exe .tgz -> farc extract"
+    # Corrupt 1 byte inside .tar.gz -> rejected with informative JSON error
+    $badTgz = "$work\corrupt.tar.gz"
+    $tb = [IO.File]::ReadAllBytes($tgzArc)
+    $tb[[int]($tb.Length / 2)] = $tb[[int]($tb.Length / 2)] -bxor 0x55
+    [IO.File]::WriteAllBytes($badTgz, $tb)
+    $ErrorActionPreference = 'Continue'
+    $badTgzJson = (& $farc t --json $badTgz 2>$null | Out-String); $ecBadTgz = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $btObj = $badTgzJson | ConvertFrom-Json
+    if ($ecBadTgz -ne 1 -or $btObj.ok -or !($btObj.error -match 'gzip')) {
+        throw "Corrupt .tar.gz JSON error check failed: exit=$ecBadTgz json=$badTgzJson"
+    }
+    Write-Host "  [PASS] .tar.gz/.tgz parallel pack, tar.exe/7-Zip interop & corruption detection" -ForegroundColor Green
+
+    # 19b. Single-file parallel .gz (>2.5 MB multi-chunk), cat/grep --json & concatenated multi-member .gz
+    $gzSrc = "$work\gz_big.log"
+    $sbGz = New-Object Text.StringBuilder
+    for ($gi = 1; $gi -le 55000; $gi++) {
+        $tag = if ($gi -eq 42000) { 'CRITICAL_NEEDLE_42K' } else { 'info_ok' }
+        [void]$sbGz.Append("2026-12-14 row=$gi tag=$tag payload=0123456789abcdef`n")
+    }
+    [IO.File]::WriteAllText($gzSrc, $sbGz.ToString(), [Text.UTF8Encoding]::new($false))
+    $gzArc = "$work\gz_big.log.gz"
+    & $farc a -q -t 8 $gzArc $gzSrc
+    if ($LASTEXITCODE -ne 0) { throw "farc single-file .gz pack failed" }
+    & $sevenz t $gzArc | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "7-Zip failed on farc parallel .gz" }
+    $gzOutDir = "$work\gz_out"
+    & $farc x -q $gzArc -o $gzOutDir
+    if ((Get-FileHash $gzSrc -Algorithm SHA256).Hash -ne (Get-FileHash "$gzOutDir\gz_big.log" -Algorithm SHA256).Hash) {
+        throw "Single-file .gz roundtrip SHA-256 mismatch"
+    }
+    $gzGrep = (& $farc grep --json $gzArc "CRITICAL_NEEDLE_42K") | ConvertFrom-Json
+    if (!$gzGrep.ok -or $gzGrep.format -ne 'gz' -or $gzGrep.matches_found -ne 1 -or $gzGrep.matches[0].line -ne 42000) {
+        throw "farc grep --json on .gz failed"
+    }
+    # Multi-member concatenated .gz
+    $p1 = "$work\mm1.txt"; $p2 = "$work\mm2.txt"
+    [IO.File]::WriteAllText($p1, "PART_ONE`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($p2, "PART_TWO`n", [Text.UTF8Encoding]::new($false))
+    & $farc a -q "$work\mm1.gz" $p1; & $farc a -q "$work\mm2.gz" $p2
+    $mmCombined = "$work\mm_both.txt.gz"
+    [IO.File]::WriteAllBytes($mmCombined, ([IO.File]::ReadAllBytes("$work\mm1.gz") + [IO.File]::ReadAllBytes("$work\mm2.gz")))
+    $mmCat = (& $farc cat --json $mmCombined) | ConvertFrom-Json
+    if (!$mmCat.ok -or $mmCat.content -ne "PART_ONE`nPART_TWO`n") {
+        throw "Multi-member concatenated .gz cat failed: $($mmCat.content)"
+    }
+    Write-Host "  [PASS] Single-file parallel .gz (>2.5 MB), grep line #42000 & multi-member .gz" -ForegroundColor Green
+
+    # 19c. Uncompressed streaming .tar + ustar magic auto-detect
+    $rawTarArc = "$work\farc_raw.tar"
+    & $farc a -q $rawTarArc $src
+    if ($LASTEXITCODE -ne 0) { throw "farc .tar pack failed" }
+    $rawTarExt = "$work\ext_raw_tar"
+    & $farc x -q $rawTarArc -o $rawTarExt
+    Assert-TreeEqual $src "$rawTarExt\corpus" "farc .tar -> farc extract"
+    $renamedTar = "$work\renamed_tar_magic.bin"
+    Copy-Item $rawTarArc $renamedTar
+    $tarMagicList = (& $farc l --json --max 5 $renamedTar) | ConvertFrom-Json
+    if (!$tarMagicList.ok -or $tarMagicList.format -ne 'tar' -or $tarMagicList.total_entries -lt 300) {
+        throw "Raw .tar ustar magic auto-detection failed"
+    }
+    Write-Host "  [PASS] Uncompressed .tar roundtrip & ustar magic detection" -ForegroundColor Green
+
+    # 19d. PK magic auto-detect (.docx / .whl) + --glob across l, grep, and selective x (ZIP & TAR.GZ)
+    $globSrc = "$work\glob_src"
+    New-Item -ItemType Directory -Force -Path "$globSrc\code", "$globSrc\docs", "$globSrc\assets" | Out-Null
+    [IO.File]::WriteAllText("$globSrc\code\app.py", "def run(): return 'GLOB_TOKEN_OK'`n")
+    [IO.File]::WriteAllText("$globSrc\docs\guide.md", "# Docs GLOB_TOKEN_OK`n")
+    [IO.File]::WriteAllBytes("$globSrc\assets\blob.bin", [byte[]]@(0, 1, 2, 3, 4))
+    $pkDocx = "$work\fake_office.docx"
+    & $farc a -q "$work\glob_src.zip" $globSrc
+    Copy-Item "$work\glob_src.zip" $pkDocx
+    $globTgz = "$work\glob_src.tar.gz"
+    & $farc a -q $globTgz $globSrc
+
+    foreach ($gArc in @($pkDocx, $globTgz)) {
+        $gl = (& $farc l --json --glob "*.py" $gArc) | ConvertFrom-Json
+        if (!$gl.ok -or $gl.total_entries -ne 1 -or !($gl.entries[0].name -match 'app\.py$')) {
+            throw "--glob l failed on $gArc"
+        }
+        $gg = (& $farc grep --json --glob "*.md" $gArc "GLOB_TOKEN_OK") | ConvertFrom-Json
+        if (!$gg.ok -or $gg.matches_found -ne 1 -or !($gg.matches[0].file -match 'guide\.md$')) {
+            throw "--glob grep failed on $gArc"
+        }
+        $selDir = "$work\sel_$([IO.Path]::GetFileNameWithoutExtension($gArc))"
+        if (Test-Path $selDir) { Remove-Item -Recurse -Force $selDir }
+        & $farc x -q --glob "*.py" $gArc -o $selDir
+        $selFiles = @(Get-ChildItem -Recurse -File $selDir | Select-Object -ExpandProperty Name)
+        if ($selFiles.Count -ne 1 -or $selFiles[0] -ne 'app.py') {
+            throw "--glob selective extract failed on $gArc : $($selFiles -join ',')"
+        }
+    }
+    Write-Host "  [PASS] PK-magic (.docx) + '--glob' filtering on l, grep, and selective x (ZIP & TAR.GZ)" -ForegroundColor Green
+
+    # 19e. Strict CLI guard: farc x <archive> <extra_pos> without -o fails cleanly with JSON diagnostic
+    $cwdGuard = "$work\cwd_guard"
+    New-Item -ItemType Directory -Force -Path $cwdGuard | Out-Null
+    Push-Location $cwdGuard
+    $ErrorActionPreference = 'Continue'
+    $strictJson = (& $farc x --json "$work\glob_src.zip" accidental_outdir 2>$null | Out-String); $ecStrict = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    Pop-Location
+    $sj = $strictJson | ConvertFrom-Json
+    $spilled = @(Get-ChildItem -Force $cwdGuard)
+    if ($ecStrict -ne 1 -or $sj.ok -or !($sj.error -match '-o') -or $spilled.Count -ne 0) {
+        throw "Strict 'farc x' positional check failed: exit=$ecStrict spilled=$($spilled.Count) json=$strictJson"
+    }
+    Write-Host "  [PASS] Strict 'farc x' rejects stray positional outdir without spilling files (JSON diagnostic)" -ForegroundColor Green
+
     Remove-Item -Recurse -Force $work
-    Write-Host "ALL 40 CORRECTNESS, SECURITY, HARDENING, FUZZ-REGRESSION & INTEROP TESTS PASSED!" -ForegroundColor Green
+    Write-Host "ALL 49 CORRECTNESS, SECURITY, HARDENING, FORMAT & INTEROP TESTS PASSED!" -ForegroundColor Green
 }
 
 # ==============================================================================

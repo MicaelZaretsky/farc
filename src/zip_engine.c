@@ -109,8 +109,10 @@ static DWORD WINAPI small_compress_worker(LPVOID arg) {
                                     NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
             free(wp);
             if (hf == INVALID_HANDLE_VALUE) {
+                DWORD err = GetLastError();
+                farc_set_error("cannot open '%s' (err=%lu)", fe->disk_path, (unsigned long)err);
                 fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n",
-                        fe->disk_path, (unsigned long)GetLastError());
+                        fe->disk_path, (unsigned long)err);
                 slot->error = true;
                 goto publish;
             }
@@ -859,13 +861,16 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wpath);
     if (zr->file_h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)err);
         fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n",
-                archive_path, (unsigned long)GetLastError());
+                archive_path, (unsigned long)err);
         return -1;
     }
 
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(zr->file_h, &fsz) || fsz.QuadPart < 22) {
+        farc_set_error("'%s' is not a valid ZIP archive", archive_path);
         fprintf(stderr, "farc: '%s' is not a valid ZIP archive\n", archive_path);
         zip_reader_close(zr);
         return -1;
@@ -1030,27 +1035,37 @@ static const char *zip_method_name(uint16_t m) {
 
 int farc_zip_list(const char *archive_path, const farc_opts *opts) {
     zip_reader zr;
-    if (zip_reader_open(&zr, archive_path) != 0) return -1;
+    if (zip_reader_open(&zr, archive_path) != 0) {
+        if (opts && opts->json_mode) farc_emit_json_error("failed to open ZIP archive");
+        return -1;
+    }
 
+    const char *glob = (opts && opts->glob_filter && opts->glob_filter[0]) ? opts->glob_filter : NULL;
+    size_t max_lim = opts ? opts->max_matches : 0;
     uint64_t total_raw = 0, total_comp = 0;
-    size_t limit = (opts && opts->max_matches > 0 && opts->max_matches < zr.count)
-        ? opts->max_matches : zr.count;
+    size_t matched_total = 0;
+    size_t shown_count = 0;
 
     for (size_t i = 0; i < zr.count; i++) {
-        total_raw += zr.entries[i].uncomp_size;
-        total_comp += zr.entries[i].comp_size;
+        const zip_parsed_entry *e = &zr.entries[i];
+        if (glob && !farc_entry_matches_glob(e->name_utf8, glob)) continue;
+        matched_total++;
+        total_raw += e->uncomp_size;
+        total_comp += e->comp_size;
     }
+    size_t limit = (max_lim > 0 && max_lim < matched_total) ? max_lim : matched_total;
 
     if (opts && opts->json_mode) {
         fputs("{\"ok\":true,\"format\":\"zip\",\"archive\":", stdout);
         farc_json_print_str(stdout, archive_path);
         fprintf(stdout, ",\"total_entries\":%zu,\"shown_entries\":%zu,\"truncated\":%s,"
                         "\"total_raw_bytes\":%llu,\"total_packed_bytes\":%llu,\"entries\":[",
-                zr.count, limit, (limit < zr.count) ? "true" : "false",
+                matched_total, limit, (limit < matched_total) ? "true" : "false",
                 (unsigned long long)total_raw, (unsigned long long)total_comp);
-        for (size_t i = 0; i < limit; i++) {
+        for (size_t i = 0; i < zr.count && shown_count < limit; i++) {
             const zip_parsed_entry *e = &zr.entries[i];
-            if (i > 0) fputc(',', stdout);
+            if (glob && !farc_entry_matches_glob(e->name_utf8, glob)) continue;
+            if (shown_count > 0) fputc(',', stdout);
             fputs("{\"name\":", stdout);
             farc_json_print_str(stdout, e->name_utf8 ? e->name_utf8 : "");
             fprintf(stdout, ",\"is_dir\":%s,\"size\":%llu,\"packed\":%llu,\"method\":\"%s\"}",
@@ -1058,25 +1073,28 @@ int farc_zip_list(const char *archive_path, const farc_opts *opts) {
                     (unsigned long long)e->uncomp_size,
                     (unsigned long long)e->comp_size,
                     zip_method_name(e->method));
+            shown_count++;
         }
         fputs("]}\n", stdout);
     } else {
         printf("%-8s %12s %12s  %s\n", "Method", "Size", "Packed", "Name");
         printf("-------- ------------ ------------  ------------------------------\n");
-        for (size_t i = 0; i < limit; i++) {
+        for (size_t i = 0; i < zr.count && shown_count < limit; i++) {
             const zip_parsed_entry *e = &zr.entries[i];
+            if (glob && !farc_entry_matches_glob(e->name_utf8, glob)) continue;
             printf("%-8s %12llu %12llu  %s\n",
                    zip_method_name(e->method),
                    (unsigned long long)e->uncomp_size,
                    (unsigned long long)e->comp_size,
                    e->name_utf8 ? e->name_utf8 : "");
+            shown_count++;
         }
-        if (limit < zr.count) {
-            printf("... (%zu more entries omitted; use --max 0 to show all)\n", zr.count - limit);
+        if (limit < matched_total) {
+            printf("... (%zu more entries omitted; use --max 0 to show all)\n", matched_total - limit);
         }
         printf("-------- ------------ ------------  ------------------------------\n");
         printf("Total: %zu entries, %llu bytes -> %llu bytes (%.1f%%)\n",
-               zr.count,
+               matched_total,
                (unsigned long long)total_raw,
                (unsigned long long)total_comp,
                total_raw ? (100.0 * (double)total_comp / (double)total_raw) : 100.0);
@@ -1153,7 +1171,10 @@ static int zip_decompress_to_mem(const zip_reader *zr, const zip_parsed_entry *e
 
 int farc_zip_cat(const char *archive_path, const char *entry_path, const farc_opts *opts) {
     zip_reader zr;
-    if (zip_reader_open(&zr, archive_path) != 0) return -1;
+    if (zip_reader_open(&zr, archive_path) != 0) {
+        if (opts && opts->json_mode) farc_emit_json_error("failed to open ZIP archive");
+        return -1;
+    }
 
     const zip_parsed_entry *found = NULL;
     for (size_t i = 0; i < zr.count; i++) {
@@ -1287,13 +1308,18 @@ static DWORD WINAPI zip_grep_worker(LPVOID arg) {
 int farc_zip_grep(const char *archive_path, const char *pattern, const farc_opts *opts) {
     double t0 = farc_now_sec();
     zip_reader zr;
-    if (zip_reader_open(&zr, archive_path) != 0) return -1;
+    if (zip_reader_open(&zr, archive_path) != 0) {
+        if (opts && opts->json_mode) farc_emit_json_error("failed to open ZIP archive");
+        return -1;
+    }
 
     size_t *file_idx = (size_t *)malloc((zr.count ? zr.count : 1) * sizeof(size_t));
     if (!file_idx) { zip_reader_close(&zr); return -1; }
+    const char *glob = (opts && opts->glob_filter && opts->glob_filter[0]) ? opts->glob_filter : NULL;
     size_t n_files = 0;
     for (size_t i = 0; i < zr.count; i++) {
         if (!zr.entries[i].is_dir && zr.entries[i].uncomp_size > 0) {
+            if (glob && !farc_entry_matches_glob(zr.entries[i].name_utf8, glob)) continue;
             file_idx[n_files++] = i;
         }
     }
@@ -1487,6 +1513,9 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
      * uncomp_size is attacker-controlled and could claim gigabytes from a
      * tiny archive. Real extraction is unaffected (file-backed mapping). */
     if (test_only && e->uncomp_size > ZIP_INMEM_MAX_BYTES) {
+        farc_set_error("entry '%s' exceeds %llu MB in-memory test limit",
+                       e->name_utf8 ? e->name_utf8 : "",
+                       (unsigned long long)(ZIP_INMEM_MAX_BYTES >> 20));
         fprintf(stderr, "farc: entry '%s' exceeds %llu MB in-memory test limit\n",
                 e->name_utf8 ? e->name_utf8 : "",
                 (unsigned long long)(ZIP_INMEM_MAX_BYTES >> 20));
@@ -1549,6 +1578,8 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
     if (rc == 0) {
         uint32_t crc = libdeflate_crc32(0, dst, (size_t)e->uncomp_size);
         if (crc != e->crc32) {
+            farc_set_error("CRC32 mismatch for '%s' (got %08X, expected %08X)",
+                           e->name_utf8, crc, e->crc32);
             fprintf(stderr, "farc: CRC32 mismatch for '%s' (got %08X, expected %08X)\n",
                     e->name_utf8, crc, e->crc32);
             rc = -1;
@@ -1652,11 +1683,18 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
     int rc = 0;
     char safe_rel[4096];
 
+    const char *glob = (!test_only && opts && opts->glob_filter && opts->glob_filter[0])
+        ? opts->glob_filter : NULL;
+
     /* Pass 1: sanitize paths and pre-create all directories safely (reject junctions/reparse points) */
     for (size_t i = 0; i < zr.count; i++) {
         zip_parsed_entry *e = &zr.entries[i];
+        if (glob) {
+            if (e->is_dir || !farc_entry_matches_glob(e->name_utf8, glob)) continue;
+        }
         if (!farc_sanitize_arc_path(e->name_utf8, safe_rel, sizeof(safe_rel))) {
             if (!e->is_dir) {
+                farc_set_error("unsafe path rejected: '%s'", e->name_utf8 ? e->name_utf8 : "");
                 fprintf(stderr, "farc: unsafe path skipped/rejected: '%s'\n",
                         e->name_utf8 ? e->name_utf8 : "");
                 rc = -1;

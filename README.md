@@ -1,8 +1,8 @@
 # farc
 
-**farc** (*Fast Archiver*) is a **742.0 KB, zero-DLL** Windows CLI archiver written in C11 (MinGW-w64 / GCC) on top of open-source **`libdeflate`** (MIT, AVX2/PCLMULQDQ, upstream commit `d168ceb`) and **full `zstd`** (BSD, upstream commit `328e415`, all levels `1..19`, LDM, runtime BMI2, and official Seekable Zstd Format).
+**farc** (*Fast Archiver*, `v1.1.0`) is a **755.5 KB, zero-DLL** Windows CLI archiver written in C11 (MinGW-w64 / GCC) on top of open-source **`libdeflate`** (MIT, AVX2/PCLMULQDQ, upstream commit `d168ceb`) and **full `zstd`** (BSD, upstream commit `328e415`, all levels `1..19`, LDM, runtime BMI2, and official Seekable Zstd Format).
 
-It focuses on fast `.zip`, `.tar.zst`, and `.zst` workflows on Windows, native Win32 I/O throughput, and script/agent-friendly CLI ergonomics (`--json`, `--code`/`--gitignore`, `--dry-run`, zero-unpack `cat --lines`, and parallel zero-unpack `grep`).
+It focuses on fast `.zip` (plus `PK`-magic `.docx/.xlsx/.pptx/.whl/.jar/.apk/.epub` inspection), `.tar.zst`, `.zst`, `.tar.gz`/`.tgz`, `.gz`, and `.tar` workflows on Windows, native Win32 I/O throughput, and script/agent-friendly CLI ergonomics (`--json`, `--glob`, `--code`/`--gitignore`, `--dry-run`, zero-unpack `cat --lines`, and parallel zero-unpack `grep`).
 
 ---
 
@@ -17,11 +17,13 @@ It focuses on fast `.zip`, `.tar.zst`, and `.zst` workflows on Windows, native W
 - **High-throughput `.tar.zst` and Official Seekable Zstd (`--seekable`):**
   - Sorts TAR entries by extension + basename (clustering similar files inside Zstd's default 8 MB `windowLog=23` window, similar to solid `.7z`), with `overlapLog=7` (LDM at `-l 5+`), xxHash64 frame checksums, async double-buffered I/O for large files, and parallel Win32 reader/writer worker pools for many small files.
   - `--seekable` writes independent 2 MB frames in parallel followed by the official **Zstandard Seekable Format** skippable seek table (`0x184D2A5E` / `0x8F92EAB1`). Standard `tar.exe`, `WinRAR 7+`, and `zstd -d` extract it normally, while `farc` auto-detects the seek table and spins up a multi-core frame pre-decoder ring (1.45 GB/s parallel verify, 2.43 GB/s compressed grep).
-- **Zero-unpack inspection & script/agent CLI (`--json`, `cat`, `grep`, `--code`, `--dry-run`):**
-  - `farc grep` searches directly inside `.zip`, `.tar.zst`, and `.zst` in RAM (multi-threaded, skips binary files, supports `-i`, `--max N`, `--json`) with 0 bytes written to disk.
+- **Zero-unpack inspection & script/agent CLI (`--json`, `--glob`, `cat`, `grep`, `--code`, `--dry-run`):**
+  - `farc grep` searches directly inside `.zip` (including `.docx/.xlsx/.whl/.jar`), `.tar.zst`, `.tar.gz`/`.tgz`, `.tar`, `.zst`, and `.gz` in RAM (multi-threaded, skips binary files, supports `-i`, `--max N`, `--glob <pat>`, `--json`) with 0 bytes written to disk.
   - `farc cat --lines A:B --json` reads exact line slices from archived files without extracting.
+  - `farc l --glob <pat>` and `farc x --glob <pat> -o <dir>` filter listings and perform selective extraction without unpacking unrelated files; `farc x` strictly requires `-o <dir>` and rejects stray positional arguments so files never spill into the current directory.
   - Standalone `.zst` / `--seekable` `.zst` `cat` and `grep` stream chunk-by-chunk with bounded RAM (handles multi-GB `.jsonl.zst` logs cleanly).
-  - `--code` / `--gitignore` excludes `.git/`, `node_modules/`, `.venv/`, `target/`, and `.gitignore` rules. Ships with [`SKILL.md`](SKILL.md) for coding agents (Claude Code, Codex CLI, Antigravity).
+  - `.tar.gz` / `.tgz` / `.gz` writing runs in parallel across all cores (`pigz`-style via `libdeflate_deflate_compress_sync`, streaming any size); reading supports multi-member RFC 1952 streams via AVX2 `libdeflate` with a strict **512 MB uncompressed in-memory cap** (use `tar.exe` for multi-GB `.gz` or prefer `--seekable .zst`).
+  - `--code` / `--gitignore` excludes `.git/`, `node_modules/`, `.venv/`, `target/`, and nested `.gitignore` rules. Ships with [`SKILL.md`](SKILL.md) for coding agents (Antigravity/Gemini, Codex CLI/ChatGPT, Claude Code).
 
 ---
 
@@ -129,8 +131,8 @@ Measured on **Intel Core i5-7300HQ** (4 physical cores, AVX2/BMI2, Windows, warm
 
 ## Security, Caveats & Limitations
 
-- **Fuzzing & Security status:** A `libFuzzer` + ASan/UBSan/LeakSanitizer harness suite with a Win32-on-POSIX shim lives in [`fuzz/`](fuzz/README.md) (contributed from Christopher Wellons' (`@skeeto`) initial ~55M-execution campaign across 4 targets: ZIP, TAR/PAX, Seekable Zstd, and 2.46M property/oracle checks on helpers). All 5 findings from that campaign plus a follow-up PAX short-record underflow (`ce89a1c`) are fixed and guarded both in [`fuzz/crashes_regress/`](fuzz/crashes_regress/) and in `test_and_bench.ps1` (**40 / 40** automated Windows SHA-256, interop, security, NTFS hardening, and fuzz-regression tests: Zip-Slip `../`, NTFS ADS `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, trailing dots/spaces, NTFS directory-junction / reparse-point blocking on extract & cyclic junction skipping on pack, parallel NTFS case-collision extract safety, partial-file cleanup on `>256 MB` errors, `>300`-char `\\?\` long paths, locked files, nested `.gitignore`, 1-byte corruption via CRC32/xxHash64, malformed ZIP64/PAX bounds, and a 512 MB per-entry cap on in-memory `cat`/`grep`/`t`). **Still, treat any young C11 archive parser cautiously on untrusted archives until it runs continuous fuzzing.**
-- **Supported formats:** `.zip` (Deflate / Zstd method 93 / Store), `.tar.zst`, and `.zst`. No `.7z`, `.rar` extraction, `.iso`, encryption, multi-volume archives, or GUI.
+- **Fuzzing & Security status:** A `libFuzzer` + ASan/UBSan/LeakSanitizer harness suite with a Win32-on-POSIX shim lives in [`fuzz/`](fuzz/README.md) (contributed from Christopher Wellons' (`@skeeto`) initial ~55M-execution campaign across 4 targets: ZIP, TAR/PAX, Seekable Zstd, and 2.46M property/oracle checks on helpers). All 5 findings from that campaign plus a follow-up PAX short-record underflow (`ce89a1c`) are fixed and guarded both in [`fuzz/crashes_regress/`](fuzz/crashes_regress/) and in `test_and_bench.ps1` (**49 / 49** automated Windows SHA-256, interop, security, NTFS hardening, format, and fuzz-regression tests: Zip-Slip `../`, NTFS ADS `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, trailing dots/spaces, NTFS directory-junction / reparse-point blocking on extract & cyclic junction skipping on pack, parallel NTFS case-collision extract safety, partial-file cleanup on `>256 MB` errors, `>300`-char `\\?\` long paths, locked files, nested `.gitignore`, 1-byte corruption via CRC32/xxHash64, malformed ZIP64/PAX bounds, `.tar.gz`/`.tgz`/`.gz`/`.tar` interop + multi-member gzip + 512 MB gzip/in-memory OOM cap, `--glob`, and strict `farc x` argument validation). **Still, treat any young C11 archive parser cautiously on untrusted archives until it runs continuous fuzzing.**
+- **Supported formats:** `.zip` (Deflate / Zstd method 93 / Store, plus `PK`-magic `.docx/.xlsx/.pptx/.whl/.jar/.apk/.epub`), `.tar.zst`/`.tzst`, `.zst`, `.tar.gz`/`.tgz`, `.gz` (reads capped at 512 MB uncompressed), and `.tar`. No `.7z`, `.rar`, `.xz`, `.bz2`, `.iso`, encryption, multi-volume archives, or GUI.
 - **Platform:** Windows-only for now (`src/win_fs.c`). Unsigned MinGW binaries may trigger Windows SmartScreen until signed. Porting the OS/threading wrapper to POSIX (`pthreads`, `opendir`, `mmap`) is the planned next step.
 
 ---
@@ -141,7 +143,7 @@ Requires MinGW-w64 GCC on `PATH` (e.g., [w64devkit](https://github.com/skeeto/w6
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildLibs
-powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 40 correctness/security/hardening/fuzz-regression tests
+powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 49 correctness/security/hardening/format/fuzz-regression tests
 powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -Runs 5        # Full benchmark suite (median of 5 runs)
 ```
 

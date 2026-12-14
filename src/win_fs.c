@@ -1,5 +1,38 @@
 #include "common.h"
 #include <ctype.h>
+#include <stdarg.h>
+
+/* ---------------- Thread-Safe Diagnostic Capture ---------------- */
+
+static volatile LONG g_last_err_set = 0;
+static char g_last_err_buf[512] = {0};
+
+void farc_clear_error(void) {
+    g_last_err_buf[0] = '\0';
+    InterlockedExchange(&g_last_err_set, 0);
+}
+
+void farc_set_error(const char *fmt, ...) {
+    if (!fmt) return;
+    if (InterlockedCompareExchange(&g_last_err_set, 1, 0) != 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_err_buf, sizeof(g_last_err_buf), fmt, ap);
+    va_end(ap);
+    g_last_err_buf[sizeof(g_last_err_buf) - 1] = '\0';
+}
+
+const char *farc_get_error(void) {
+    return farc_atomic_load_long(&g_last_err_set) ? g_last_err_buf : "";
+}
+
+void farc_emit_json_error(const char *fallback) {
+    const char *msg = farc_get_error();
+    if (!msg || !msg[0]) msg = fallback ? fallback : "operation failed";
+    fputs("{\"ok\":false,\"error\":", stdout);
+    farc_json_print_str(stdout, msg);
+    fputs("}\n", stdout);
+}
 
 /* ---------------- Timer & CPU ---------------- */
 
@@ -167,6 +200,46 @@ bool farc_glob_match(const char *pat, const char *str) {
     }
     while (*pat == '*') pat++;
     return *pat == '\0';
+}
+
+bool farc_entry_matches_glob(const char *entry_name, const char *glob_pat) {
+    if (!glob_pat || !glob_pat[0]) return true;
+    if (!entry_name || !entry_name[0]) return false;
+
+    char norm_name[4096];
+    size_t ni = 0;
+    const char *p = entry_name;
+    while (*p == '/' || *p == '\\') p++;
+    if (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) p += 2;
+    while (*p && ni + 1 < sizeof(norm_name)) {
+        norm_name[ni++] = (*p == '\\') ? '/' : *p;
+        p++;
+    }
+    while (ni > 0 && norm_name[ni - 1] == '/') ni--;
+    norm_name[ni] = '\0';
+
+    char norm_pat[1024];
+    size_t pi = 0;
+    const char *q = glob_pat;
+    while (*q == '/' || *q == '\\') q++;
+    if (q[0] == '.' && (q[1] == '/' || q[1] == '\\')) q += 2;
+    while (*q && pi + 1 < sizeof(norm_pat)) {
+        norm_pat[pi++] = (*q == '\\') ? '/' : *q;
+        q++;
+    }
+    while (pi > 0 && norm_pat[pi - 1] == '/') pi--;
+    norm_pat[pi] = '\0';
+    if (pi == 0) return true;
+
+    if (farc_glob_match(norm_pat, norm_name)) return true;
+
+    /* If pattern has no '/', also match against basename (e.g. --glob "README.md") */
+    if (!strchr(norm_pat, '/')) {
+        const char *slash = strrchr(norm_name, '/');
+        const char *base = slash ? slash + 1 : norm_name;
+        if (farc_glob_match(norm_pat, base)) return true;
+    }
+    return false;
 }
 
 typedef struct {
@@ -504,8 +577,10 @@ int farc_scan_inputs(const char *const *inputs, int n_inputs,
 
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
+            DWORD err = GetLastError();
+            farc_set_error("cannot access '%s' (err=%lu)", clean, (unsigned long)err);
             fprintf(stderr, "farc: cannot access '%s' (err=%lu)\n",
-                    clean, (unsigned long)GetLastError());
+                    clean, (unsigned long)err);
             free(wpath);
             free(clean);
             rc = -1;
@@ -812,6 +887,7 @@ int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
                 if (attrs == INVALID_FILE_ATTRIBUTES ||
                     !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
                     (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    farc_set_error("refusing to extract through reparse point/non-dir '%s'", full);
                     fprintf(stderr, "farc: refusing to extract through reparse point/non-dir '%s'\n", full);
                     free(w); free(full);
                     return -1;
@@ -830,6 +906,7 @@ int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
         free(wf);
         if (attrs != INVALID_FILE_ATTRIBUTES &&
             (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+            farc_set_error("refusing to overwrite reparse point/directory '%s'", full);
             fprintf(stderr, "farc: refusing to overwrite reparse point/directory '%s'\n", full);
             free(full);
             return -1;

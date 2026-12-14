@@ -60,6 +60,8 @@ if ($RebuildLibs -or !(Test-Path $libDeflateA)) {
     $ldSrc = @(
         "$root\third_party\libdeflate\lib\deflate_compress.c",
         "$root\third_party\libdeflate\lib\deflate_decompress.c",
+        "$root\third_party\libdeflate\lib\gzip_compress.c",
+        "$root\third_party\libdeflate\lib\gzip_decompress.c",
         "$root\third_party\libdeflate\lib\crc32.c",
         "$root\third_party\libdeflate\lib\utils.c",
         "$root\third_party\libdeflate\lib\x86\cpu_features.c"

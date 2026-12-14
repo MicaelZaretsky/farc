@@ -39,7 +39,7 @@ case "$(uname -m)" in
     aarch64|arm64) ldsuf=arm ;;
     *)             ldsuf=x86 ;;
 esac
-for f in deflate_compress deflate_decompress crc32 utils; do
+for f in deflate_compress deflate_decompress gzip_compress gzip_decompress crc32 utils; do
     $CC $CTP -I"$root/third_party/libdeflate" -c "$root/third_party/libdeflate/lib/$f.c" -o "$obj/ld_$f.o"
 done
 $CC $CTP -I"$root/third_party/libdeflate" -c "$root/third_party/libdeflate/lib/$ldsuf/cpu_features.c" -o "$obj/ld_cpu_features.o"
