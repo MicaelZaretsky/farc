@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FARC_VERSION "1.1.0"
+#define FARC_VERSION "1.2.0"
 
 #define FARC_ZIP_STORE   0
 #define FARC_ZIP_DEFLATE 8
@@ -24,6 +24,21 @@
 
 #define FARC_MIN(a, b) ((a) < (b) ? (a) : (b))
 #define FARC_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+typedef struct {
+    char *name;
+    char *path;
+    uint64_t size;
+    char sha256[65];
+} farc_hash_item;
+
+typedef struct {
+    farc_hash_item *items;
+    size_t count;
+    size_t cap;
+    CRITICAL_SECTION cs;
+    bool cs_init;
+} farc_hash_list;
 
 typedef struct {
     int level;           /* -1 = format default (6 for ZIP/Deflate, 3 for Zstd) */
@@ -35,10 +50,13 @@ typedef struct {
     int use_gitignore;   /* --gitignore / --code: skip .git, node_modules & .gitignore rules */
     int seekable;        /* --seekable: official Zstd Seekable Format (parallel decode + random access) */
     int ignore_case;     /* -i: case-insensitive grep */
+    int context_lines;   /* -C N: context lines before/after each grep match */
+    int emit_sha256;     /* --sha256: compute SHA-256 on extracted/listed files */
     size_t max_matches;  /* --max N: limit matches (grep) or entries (list), 0 = unlimited */
     uint64_t line_start; /* --lines A:B (1-based inclusive, 0 = start) */
     uint64_t line_end;   /* --lines A:B (1-based inclusive, 0 = end) */
     const char *glob_filter; /* --glob <pat>: filter entries in l, grep, x */
+    farc_hash_list *hash_out; /* optional collector populated when emit_sha256 != 0 */
 } farc_opts;
 
 typedef struct {
@@ -150,6 +168,19 @@ void farc_clear_error(void);
 void farc_set_error(const char *fmt, ...);
 const char *farc_get_error(void);
 void farc_emit_json_error(const char *fallback);
+
+/* Thread-safe SHA-256 result collector (--sha256) */
+void farc_hash_list_init(farc_hash_list *hl);
+void farc_hash_list_add(farc_hash_list *hl, const char *name, const char *path,
+                        uint64_t size, const char sha256[65]);
+void farc_hash_list_free(farc_hash_list *hl);
+
+/* Print context lines before/after a match inside an in-memory buffer */
+void farc_emit_grep_context_json(FILE *f, const uint8_t *buf, size_t len,
+                                 size_t line_start_off, size_t line_end_off, int ctx_n);
+void farc_emit_grep_context_text(FILE *f, const char *file_prefix, const uint8_t *buf, size_t len,
+                                 size_t line_start_off, size_t line_end_off,
+                                 uint64_t line_no, int ctx_n, bool after_mode);
 
 /* Little-endian helpers */
 static inline uint16_t farc_rd16(const uint8_t *p) {

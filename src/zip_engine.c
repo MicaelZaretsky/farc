@@ -1,4 +1,5 @@
 #include "zip_engine.h"
+#include "sha256.h"
 #include "libdeflate.h"
 #include "zstd.h"
 
@@ -1220,6 +1221,7 @@ typedef struct {
     size_t needle_len;
     bool ignore_case;
     bool json_mode;
+    int context_lines;
     size_t max_matches;
     volatile LONG64 next_idx;
     volatile LONG64 files_scanned;
@@ -1282,11 +1284,22 @@ static DWORD WINAPI zip_grep_worker(LPVOID arg) {
                                 farc_json_print_str(stdout, e->name_utf8);
                                 fprintf(stdout, ",\"line\":%llu,\"text\":", (unsigned long long)line_no);
                                 farc_json_print_str_n(stdout, (const char *)(buf + cur), cap_len);
+                                if (ctx->context_lines > 0) {
+                                    farc_emit_grep_context_json(stdout, buf, len, cur, line_end, ctx->context_lines);
+                                }
                                 fputc('}', stdout);
                             } else {
+                                if (ctx->context_lines > 0) {
+                                    farc_emit_grep_context_text(stdout, e->name_utf8, buf, len, cur, line_end,
+                                                                line_no, ctx->context_lines, false);
+                                }
                                 printf("%s:%llu:", e->name_utf8, (unsigned long long)line_no);
                                 fwrite(buf + cur, 1, cap_len, stdout);
                                 putchar('\n');
+                                if (ctx->context_lines > 0) {
+                                    farc_emit_grep_context_text(stdout, e->name_utf8, buf, len, cur, line_end,
+                                                                line_no, ctx->context_lines, true);
+                                }
                             }
                         }
                         LeaveCriticalSection(&ctx->out_cs);
@@ -1317,15 +1330,18 @@ int farc_zip_grep(const char *archive_path, const char *pattern, const farc_opts
     if (!file_idx) { zip_reader_close(&zr); return -1; }
     const char *glob = (opts && opts->glob_filter && opts->glob_filter[0]) ? opts->glob_filter : NULL;
     size_t n_files = 0;
+    uint64_t total_scan_bytes = 0;
     for (size_t i = 0; i < zr.count; i++) {
         if (!zr.entries[i].is_dir && zr.entries[i].uncomp_size > 0) {
             if (glob && !farc_entry_matches_glob(zr.entries[i].name_utf8, glob)) continue;
             file_idx[n_files++] = i;
+            total_scan_bytes += zr.entries[i].uncomp_size;
         }
     }
 
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
-    int nthreads = (int)FARC_MIN((size_t)threads, n_files);
+    int nthreads = (total_scan_bytes < (512ULL * 1024ULL) && n_files < 32)
+        ? 1 : (int)FARC_MIN((size_t)threads, n_files);
     if (nthreads < 1) nthreads = 1;
 
     zip_grep_ctx ctx;
@@ -1337,6 +1353,7 @@ int farc_zip_grep(const char *archive_path, const char *pattern, const farc_opts
     ctx.needle_len = strlen(pattern);
     ctx.ignore_case = opts && opts->ignore_case != 0;
     ctx.json_mode = opts && opts->json_mode != 0;
+    ctx.context_lines = opts ? opts->context_lines : 0;
     ctx.max_matches = opts ? opts->max_matches : 0;
     InitializeCriticalSection(&ctx.out_cs);
 
@@ -1382,12 +1399,14 @@ typedef struct {
     const size_t *order;
     size_t n_files;
     bool test_only;
+    farc_hash_list *hash_out;
     volatile LONG64 next_idx;
     volatile LONG errors;
 } zip_extract_ctx;
 
 static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
-                             bool test_only, struct libdeflate_decompressor *ld,
+                             bool test_only, farc_hash_list *hash_out,
+                             struct libdeflate_decompressor *ld,
                              ZSTD_DCtx *zd, uint8_t *scratch, size_t scratch_cap) {
     if (e->lfh_offset > zr->size || zr->size - e->lfh_offset < 30) {
         fprintf(stderr, "farc: LFH out of bounds for '%s'\n", e->name_utf8);
@@ -1433,6 +1452,11 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
             farc_set_file_mtime_ft(hf, farc_dos_to_filetime(e->dos_time));
             CloseHandle(hf);
         }
+        if (hash_out) {
+            char hex[65];
+            farc_sha256_hex("", 0, hex);
+            farc_hash_list_add(hash_out, e->name_utf8, e->out_path, 0, hex);
+        }
         return 0;
     }
 
@@ -1460,6 +1484,11 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
             CloseHandle(hf);
             if (!ok) return -1;
         }
+        if (hash_out) {
+            char hex[65];
+            farc_sha256_hex(src, (size_t)e->uncomp_size, hex);
+            farc_hash_list_add(hash_out, e->name_utf8, e->out_path, e->uncomp_size, hex);
+        }
         return 0;
     }
 
@@ -1478,6 +1507,8 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         ZSTD_inBuffer zin = { src, (size_t)e->comp_size, 0 };
         uint32_t crc = 0;
         uint64_t total_out = 0;
+        farc_sha256_ctx sctx;
+        if (hash_out) farc_sha256_init(&sctx);
         int rc = 0;
         while (zin.pos < zin.size) {
             ZSTD_outBuffer zout = { scratch, scratch_cap, 0 };
@@ -1485,6 +1516,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
             if (ZSTD_isError(zrc)) { rc = -1; break; }
             if (zout.pos > 0) {
                 crc = libdeflate_crc32(crc, scratch, zout.pos);
+                if (hash_out) farc_sha256_update(&sctx, scratch, zout.pos);
                 total_out += zout.pos;
                 if (!test_only && !farc_write_all(hf, scratch, zout.pos)) { rc = -1; break; }
             }
@@ -1499,6 +1531,12 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         if (bad) {
             fprintf(stderr, "farc: Zstd stream integrity error for '%s'\n", e->name_utf8);
             return -1;
+        }
+        if (hash_out) {
+            uint8_t dig[32]; char hex[65];
+            farc_sha256_final(&sctx, dig);
+            farc_sha256_to_hex(dig, hex);
+            farc_hash_list_add(hash_out, e->name_utf8, e->out_path, e->uncomp_size, hex);
         }
         return 0;
     }
@@ -1586,6 +1624,11 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         }
     }
 
+    char hex_out[65];
+    if (rc == 0 && hash_out) {
+        farc_sha256_hex(dst, (size_t)e->uncomp_size, hex_out);
+    }
+
     if (used_fmap) {
         UnmapViewOfFile(dst);
         CloseHandle(hmap);
@@ -1615,6 +1658,9 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         }
         if (used_valloc) VirtualFree(dst, 0, MEM_RELEASE);
     }
+    if (rc == 0 && hash_out) {
+        farc_hash_list_add(hash_out, e->name_utf8, e->out_path, e->uncomp_size, hex_out);
+    }
     return rc;
 }
 
@@ -1635,7 +1681,7 @@ static DWORD WINAPI zip_extract_worker(LPVOID arg) {
         LONG64 pos = InterlockedIncrement64(&ctx->next_idx) - 1;
         if (pos >= (LONG64)ctx->n_files || farc_atomic_load_long(&ctx->errors) > 0) break;
         const zip_parsed_entry *e = &ctx->zr->entries[ctx->order[pos]];
-        if (extract_one_entry(ctx->zr, e, ctx->test_only, ld, zd,
+        if (extract_one_entry(ctx->zr, e, ctx->test_only, ctx->hash_out, ld, zd,
                               scratch, SCRATCH_BUF_SIZE) != 0) {
             InterlockedIncrement(&ctx->errors);
             break;
@@ -1739,10 +1785,13 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
 
     /* Pass 2: Extract / verify files in parallel */
     if (rc == 0 && n_files > 0) {
+        uint64_t total_extract_bytes = 0;
+        for (size_t k = 0; k < n_files; k++) total_extract_bytes += zr.entries[file_order[k]].uncomp_size;
         g_sort_entries = zr.entries;
         qsort(file_order, n_files, sizeof(size_t), cmp_entry_desc);
 
-        int nthreads = (int)FARC_MIN((size_t)threads, n_files);
+        int nthreads = (total_extract_bytes < (512ULL * 1024ULL) && n_files < 32)
+            ? 1 : (int)FARC_MIN((size_t)threads, n_files);
         if (nthreads < 1) nthreads = 1;
 
         zip_extract_ctx ctx;
@@ -1751,6 +1800,7 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
         ctx.order = file_order;
         ctx.n_files = n_files;
         ctx.test_only = test_only;
+        ctx.hash_out = (opts && opts->emit_sha256) ? opts->hash_out : NULL;
 
         if (nthreads == 1) {
             zip_extract_worker(&ctx);

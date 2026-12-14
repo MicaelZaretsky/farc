@@ -83,14 +83,15 @@ static void print_help(void) {
         "  farc l [options] <archive>                         List contents\n"
         "  farc t [options] <archive>                         Test integrity\n"
         "  farc cat [options] <archive> [<entry>]             Zero-unpack file read to stdout\n"
-        "  farc grep [options] <archive> <pattern>            Zero-unpack parallel search inside archive\n\n"
+        "  farc grep [options] <archive> <pattern>            Zero-unpack parallel search inside archive\n"
+        "  farc batch                                         NDJSON stdin mode: 1 JSON string-array cmd/line\n\n"
         "Formats:\n"
         "  .zip                Standard ZIP (parallel AVX2 libdeflate + parallel chunks, ZIP64, UTF-8)\n"
         "                      (also auto-detects PK-based .docx/.xlsx/.pptx/.whl/.jar/.apk/.epub)\n"
         "  .tar.zst / .tzst    Streaming TAR + full Zstd (levels 1..19, solid sort, optional --seekable)\n"
-        "  .zst                Single-file Zstandard (monolithic MT or --seekable parallel decode)\n"
-        "  .tar.gz / .tgz      TAR + parallel RFC 1952 Gzip (read capped at 512 MB uncompressed)\n"
-        "  .gz                 Single-file parallel RFC 1952 Gzip (read capped at 512 MB uncompressed)\n"
+        "  .zst                Single-file Zstandard (monolithic MT or --seekable parallel decode/grep)\n"
+        "  .tar.gz / .tgz      TAR + parallel RFC 1952 Gzip (unlimited streaming decode, bounded RAM)\n"
+        "  .gz                 Single-file parallel RFC 1952 Gzip (unlimited streaming decode, multi-member)\n"
         "  .tar                Uncompressed streaming TAR (any size)\n\n"
         "Options:\n"
         "  -l <N>              Compression level (ZIP/GZ: 0..12 [def 6], ZST: 1..19 [def 3])\n"
@@ -98,8 +99,10 @@ static void print_help(void) {
         "  -t <N>              Worker threads (default: %d logical cores)\n"
         "  -o <dir>            Output directory for extract (default: current dir)\n"
         "  --glob <pattern>    Filter entries in 'l', 'grep', or selective 'x' (e.g. \"*.py\")\n"
-        "  --seekable          Write official Zstd Seekable Format (parallel decode + random access)\n"
-        "  --gitignore, --code Skip .git, node_modules, .venv, target & .gitignore rules\n"
+        "  -C, --context <N>   Include N context lines before/after each 'grep' match\n"
+        "  --sha256            Compute SHA-256 hex digest for each extracted file ('x --json')\n"
+        "  --seekable          Write official Zstd Seekable Format (parallel decode + parallel grep)\n"
+        "  --gitignore, --code Skip .git, node_modules, .venv, target & nested .gitignore rules\n"
         "  --dry-run           Scan inputs and report plan without writing archive\n"
         "  --json              Machine-readable structured JSON output (AI-agent friendly)\n"
         "  --lines <A:B>       Line range for 'cat' (1-based inclusive, e.g. --lines 10:50)\n"
@@ -114,33 +117,20 @@ static void emit_json_error(const char *msg) {
     farc_emit_json_error(msg);
 }
 
-int main(void) {
+static int farc_dispatch(int argc, char **argv, bool in_batch) {
     farc_clear_error();
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
-
-    int argc = 0;
-    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!wargv || argc < 2) {
-        if (wargv) LocalFree(wargv);
-        print_help();
+    if (argc < 2) {
+        if (in_batch) emit_json_error("empty batch command");
+        else print_help();
         return 1;
     }
 
-    char **argv = (char **)calloc((size_t)argc, sizeof(char *));
-    for (int i = 0; i < argc; i++) argv[i] = farc_wide_to_utf8(wargv[i]);
-    LocalFree(wargv);
-
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
         print_help();
-        for (int i = 0; i < argc; i++) free(argv[i]);
-        free(argv);
         return 0;
     }
     if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0) {
         printf("farc %s\n", FARC_VERSION);
-        for (int i = 0; i < argc; i++) free(argv[i]);
-        free(argv);
         return 0;
     }
 
@@ -152,9 +142,9 @@ int main(void) {
     else if (strcmp(argv[1], "cat") == 0)  cmd = CMD_CAT;
     else if (strcmp(argv[1], "grep") == 0) cmd = CMD_GREP;
     else {
-        fprintf(stderr, "farc: unknown command '%s' (use a, x, l, t, cat, grep)\n", argv[1]);
-        for (int i = 0; i < argc; i++) free(argv[i]);
-        free(argv);
+        farc_set_error("unknown command '%s' (use a, x, l, t, cat, grep, batch)", argv[1]);
+        if (in_batch) emit_json_error("unknown command");
+        else fprintf(stderr, "farc: unknown command '%s' (use a, x, l, t, cat, grep, batch)\n", argv[1]);
         return 1;
     }
 
@@ -165,6 +155,7 @@ int main(void) {
 
     const char *out_dir = ".";
     const char **pos_args = (const char **)malloc((size_t)argc * sizeof(char *));
+    if (!pos_args) return 1;
     int n_pos = 0;
 
     for (int i = 2; i < argc; i++) {
@@ -178,8 +169,13 @@ int main(void) {
             opts.use_gitignore = 1;
         } else if (strcmp(argv[i], "--seekable") == 0) {
             opts.seekable = 1;
+        } else if (strcmp(argv[i], "--sha256") == 0) {
+            opts.emit_sha256 = 1;
         } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--ignore-case") == 0) {
             opts.ignore_case = 1;
+        } else if ((strcmp(argv[i], "-C") == 0 || strcmp(argv[i], "--context") == 0) && i + 1 < argc) {
+            opts.context_lines = atoi(argv[++i]);
+            if (opts.context_lines < 0) opts.context_lines = 0;
         } else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
             opts.level = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
@@ -200,23 +196,20 @@ int main(void) {
             else if (_stricmp(m, "zstd") == 0) opts.zip_method = FARC_ZIP_ZSTD;
             else if (_stricmp(m, "store") == 0) opts.zip_method = FARC_ZIP_STORE;
             else {
-                if (opts.json_mode) emit_json_error("unknown zip method");
+                if (opts.json_mode || in_batch) emit_json_error("unknown zip method");
                 else fprintf(stderr, "farc: unknown method '%s'\n", m);
                 free(pos_args);
-                for (int k = 0; k < argc; k++) free(argv[k]);
-                free(argv);
                 return 1;
             }
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_help();
             free(pos_args);
-            for (int k = 0; k < argc; k++) free(argv[k]);
-            free(argv);
             return 0;
         } else {
             pos_args[n_pos++] = argv[i];
         }
     }
+    if (in_batch && !opts.json_mode) opts.json_mode = 1;
 
     int rc = 1;
     double t0 = farc_now_sec();
@@ -362,6 +355,13 @@ int main(void) {
         if (fmt == FMT_UNKNOWN) fmt = detect_format_by_magic(archive);
         bool test_only = (cmd == CMD_TEST);
 
+        farc_hash_list hlist;
+        bool use_hashes = (!test_only && opts.emit_sha256 != 0);
+        if (use_hashes) {
+            farc_hash_list_init(&hlist);
+            opts.hash_out = &hlist;
+        }
+
         if (fmt == FMT_ZIP)         rc = farc_zip_extract(archive, out_dir, &opts, test_only);
         else if (fmt == FMT_TARZST) rc = farc_tar_extract_ex(archive, out_dir, &opts, test_only, FARC_TAR_ZSTD);
         else if (fmt == FMT_TARGZ)  rc = farc_tar_extract_ex(archive, out_dir, &opts, test_only, FARC_TAR_GZIP);
@@ -369,6 +369,7 @@ int main(void) {
         else if (fmt == FMT_ZST)    rc = farc_zst_decompress_file(archive, out_dir, &opts, test_only);
         else if (fmt == FMT_GZ)     rc = farc_gz_decompress_file(archive, out_dir, &opts, test_only);
         else {
+            if (use_hashes) farc_hash_list_free(&hlist);
             if (opts.json_mode) emit_json_error("unrecognized archive format");
             else fprintf(stderr, "farc: unrecognized archive format '%s'\n", archive);
             goto cleanup;
@@ -385,13 +386,32 @@ int main(void) {
                     fputs(",\"out_dir\":", stdout);
                     farc_json_print_str(stdout, out_dir);
                 }
+                if (use_hashes) {
+                    fputs(",\"files\":[", stdout);
+                    for (size_t hi = 0; hi < hlist.count; hi++) {
+                        if (hi > 0) fputc(',', stdout);
+                        fputs("{\"name\":", stdout);
+                        farc_json_print_str(stdout, hlist.items[hi].name);
+                        fputs(",\"path\":", stdout);
+                        farc_json_print_str(stdout, hlist.items[hi].path);
+                        fprintf(stdout, ",\"size\":%llu,\"sha256\":\"%s\"}",
+                                (unsigned long long)hlist.items[hi].size, hlist.items[hi].sha256);
+                    }
+                    fputc(']', stdout);
+                }
                 fprintf(stdout, ",\"elapsed_ms\":%.2f}\n", dt * 1000.0);
             } else if (!opts.quiet) {
+                if (use_hashes) {
+                    for (size_t hi = 0; hi < hlist.count; hi++) {
+                        printf("%s  %s\n", hlist.items[hi].sha256, hlist.items[hi].path);
+                    }
+                }
                 printf("%s %s OK in %.3fs\n", test_only ? "Tested" : "Extracted", archive, dt);
             }
         } else if (opts.json_mode) {
             emit_json_error(test_only ? "integrity check failed" : "extraction failed");
         }
+        if (use_hashes) farc_hash_list_free(&hlist);
     } else if (cmd == CMD_LIST) {
         if (n_pos < 1) {
             if (opts.json_mode) emit_json_error("'l' requires <archive>");
@@ -477,7 +497,191 @@ int main(void) {
 
 cleanup:
     free(pos_args);
+    return rc == 0 ? 0 : 1;
+}
+
+/* Parse a JSON string array line: ["cmd", "arg1", ...] -> malloc'd argv (caller frees) */
+static int parse_json_str_array(const char *line, char ***out_argv, int *out_argc) {
+    *out_argv = NULL;
+    *out_argc = 0;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '[') return -1;
+    p++;
+
+    int cap = 16, n = 1;
+    char **arr = (char **)calloc((size_t)cap, sizeof(char *));
+    if (!arr) return -1;
+    arr[0] = farc_strdup("farc");
+    if (!arr[0]) { free(arr); return -1; }
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == ']') { p++; break; }
+        if (n > 1) {
+            if (*p != ',') goto fail;
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        }
+        if (*p != '"') goto fail;
+        p++;
+
+        size_t scap = 64, slen = 0;
+        char *s = (char *)malloc(scap);
+        if (!s) goto fail;
+        while (*p && *p != '"') {
+            unsigned char ch = (unsigned char)*p++;
+            if (ch == '\\') {
+                if (!*p) { free(s); goto fail; }
+                char esc = *p++;
+                switch (esc) {
+                    case '"':  ch = '"';  break;
+                    case '\\': ch = '\\'; break;
+                    case '/':  ch = '/';  break;
+                    case 'b':  ch = '\b'; break;
+                    case 'f':  ch = '\f'; break;
+                    case 'n':  ch = '\n'; break;
+                    case 'r':  ch = '\r'; break;
+                    case 't':  ch = '\t'; break;
+                    case 'u': {
+                        unsigned code = 0;
+                        for (int k = 0; k < 4; k++) {
+                            char h = p[k];
+                            if (h >= '0' && h <= '9') code = (code << 4) | (unsigned)(h - '0');
+                            else if (h >= 'a' && h <= 'f') code = (code << 4) | (unsigned)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') code = (code << 4) | (unsigned)(h - 'A' + 10);
+                            else { free(s); goto fail; }
+                        }
+                        p += 4;
+                        if (slen + 4 >= scap) {
+                            scap *= 2;
+                            char *ns = (char *)realloc(s, scap);
+                            if (!ns) { free(s); goto fail; }
+                            s = ns;
+                        }
+                        if (code < 0x80) {
+                            s[slen++] = (char)code;
+                        } else if (code < 0x800) {
+                            s[slen++] = (char)(0xC0 | (code >> 6));
+                            s[slen++] = (char)(0x80 | (code & 0x3F));
+                        } else {
+                            s[slen++] = (char)(0xE0 | (code >> 12));
+                            s[slen++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                            s[slen++] = (char)(0x80 | (code & 0x3F));
+                        }
+                        continue;
+                    }
+                    default: free(s); goto fail;
+                }
+            }
+            if (slen + 2 >= scap) {
+                scap *= 2;
+                char *ns = (char *)realloc(s, scap);
+                if (!ns) { free(s); goto fail; }
+                s = ns;
+            }
+            s[slen++] = (char)ch;
+        }
+        if (*p != '"') { free(s); goto fail; }
+        p++;
+        s[slen] = '\0';
+
+        if (n >= cap) {
+            cap *= 2;
+            char **na = (char **)realloc(arr, (size_t)cap * sizeof(char *));
+            if (!na) { free(s); goto fail; }
+            arr = na;
+        }
+        arr[n++] = s;
+    }
+
+    *out_argv = arr;
+    *out_argc = n;
+    return 0;
+
+fail:
+    for (int i = 0; i < n; i++) free(arr[i]);
+    free(arr);
+    return -1;
+}
+
+static int run_batch_mode(void) {
+    size_t cap = 4096;
+    char *line = (char *)malloc(cap);
+    if (!line) return 1;
+
+    for (;;) {
+        size_t len = 0;
+        int c;
+        while ((c = fgetc(stdin)) != EOF) {
+            if (c == '\n') break;
+            if (len + 2 >= cap) {
+                cap *= 2;
+                char *nl = (char *)realloc(line, cap);
+                if (!nl) { free(line); return 1; }
+                line = nl;
+            }
+            line[len++] = (char)c;
+        }
+        if (len == 0 && c == EOF) break;
+        line[len] = '\0';
+
+        const char *p = line;
+        /* Skip optional UTF-8 BOM on first line */
+        if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p == '\0' || *p == '#') {
+            if (c == EOF) break;
+            continue;
+        }
+
+        char **bargv = NULL;
+        int bargc = 0;
+        if (parse_json_str_array(p, &bargv, &bargc) != 0 || bargc < 2) {
+            farc_clear_error();
+            farc_emit_json_error("batch expects JSON string array per line, e.g. [\"l\",\"--json\",\"archive.zip\"]");
+            fflush(stdout);
+            if (bargv) {
+                for (int i = 0; i < bargc; i++) free(bargv[i]);
+                free(bargv);
+            }
+        } else {
+            farc_dispatch(bargc, bargv, true);
+            fflush(stdout);
+            for (int i = 0; i < bargc; i++) free(bargv[i]);
+            free(bargv);
+        }
+        if (c == EOF) break;
+    }
+
+    free(line);
+    return 0;
+}
+
+int main(void) {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
+    int argc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wargv || argc < 2) {
+        if (wargv) LocalFree(wargv);
+        print_help();
+        return 1;
+    }
+
+    char **argv = (char **)calloc((size_t)argc, sizeof(char *));
+    for (int i = 0; i < argc; i++) argv[i] = farc_wide_to_utf8(wargv[i]);
+    LocalFree(wargv);
+
+    int rc = 0;
+    if (strcmp(argv[1], "batch") == 0) {
+        rc = run_batch_mode();
+    } else {
+        rc = farc_dispatch(argc, argv, false);
+    }
+
     for (int i = 0; i < argc; i++) free(argv[i]);
     free(argv);
-    return rc == 0 ? 0 : 1;
+    return rc;
 }

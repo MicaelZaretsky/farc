@@ -110,14 +110,18 @@ if ($RebuildLibs -or !(Test-Path $libZstdA)) {
 Write-Host "Building farc.exe..."
 $appSrc = @(
     "$root\src\win_fs.c",
+    "$root\src\sha256.c",
+    "$root\src\gz_stream.c",
     "$root\src\zip_engine.c",
     "$root\src\tarzst_engine.c",
     "$root\src\main.c"
 )
 $appObjs = @()
 foreach ($f in $appSrc) {
-    $o = Join-Path $obj ("app_" + [IO.Path]::GetFileNameWithoutExtension($f) + ".o")
-    & $gcc -std=c11 -Os -Wall -Wextra -DNDEBUG -ffunction-sections -fdata-sections `
+    $base = [IO.Path]::GetFileNameWithoutExtension($f)
+    $o = Join-Path $obj ("app_" + $base + ".o")
+    $opt = if ($base -in @('gz_stream', 'sha256')) { '-O3' } else { '-Os' }
+    & $gcc -std=c11 $opt -Wall -Wextra -DNDEBUG -ffunction-sections -fdata-sections `
         -I"$root\src" -I"$root\third_party\libdeflate" -I"$root\third_party\zstd\lib" `
         -c $f -o $o
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling $f" }

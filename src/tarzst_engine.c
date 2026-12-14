@@ -1,9 +1,12 @@
 #include "tarzst_engine.h"
+#include "sha256.h"
+#include "gz_stream.h"
 #include "libdeflate.h"
 #include "zstd.h"
 
 #define GZ_CHUNK_SIZE       (1024U * 1024U)
-#define GZIP_INMEM_MAX_BYTES (512ULL * 1024ULL * 1024ULL)
+#define GZIP_FAST_IN_MAX    (4ULL * 1024ULL * 1024ULL)
+#define GZIP_FAST_OUT_MAX   (16ULL * 1024ULL * 1024ULL)
 
 #define ZST_IN_BUF_SIZE     (512U * 1024U)
 #define ZST_OUT_BUF_SIZE    (256U * 1024U)
@@ -106,6 +109,8 @@ typedef struct {
     int ring_size;
     int level;
     int n_workers;
+    bool sync_mode;
+    struct libdeflate_compressor *sync_c;
     HANDLE *workers;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv_work;
@@ -327,6 +332,8 @@ typedef struct {
     int ring_size;
     int level;
     int n_workers;
+    bool sync_mode;
+    struct libdeflate_compressor *sync_c;
     HANDLE *workers;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv_work;
@@ -392,16 +399,19 @@ static int gz_enc_init(gz_enc_ctx *ctx, farc_buf_writer *bw, int level, int thre
     memset(ctx, 0, sizeof(*ctx));
     ctx->level = level;
     ctx->n_workers = threads > 0 ? threads : 1;
-    ctx->ring_size = ctx->n_workers * 2;
-    if (ctx->ring_size < 4) ctx->ring_size = 4;
+    ctx->sync_mode = (ctx->n_workers <= 1);
+    ctx->ring_size = ctx->sync_mode ? 1 : (ctx->n_workers * 2);
+    if (!ctx->sync_mode && ctx->ring_size < 4) ctx->ring_size = 4;
 
     uint8_t hdr[10] = { 0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF };
     hdr[8] = (level <= 1) ? 4 : (level >= 8 ? 2 : 0);
     if (farc_bw_write(bw, hdr, 10) != 0) return -1;
 
     ctx->ring = (gz_enc_slot *)calloc((size_t)ctx->ring_size, sizeof(gz_enc_slot));
-    ctx->workers = (HANDLE *)malloc((size_t)ctx->n_workers * sizeof(HANDLE));
-    if (!ctx->ring || !ctx->workers) {
+    if (!ctx->sync_mode) {
+        ctx->workers = (HANDLE *)malloc((size_t)ctx->n_workers * sizeof(HANDLE));
+    }
+    if (!ctx->ring || (!ctx->sync_mode && !ctx->workers)) {
         free(ctx->ring); free(ctx->workers);
         return -1;
     }
@@ -415,6 +425,15 @@ static int gz_enc_init(gz_enc_ctx *ctx, farc_buf_writer *bw, int level, int thre
             free(ctx->ring); free(ctx->workers);
             return -1;
         }
+    }
+
+    if (ctx->sync_mode) {
+        ctx->sync_c = libdeflate_alloc_compressor(level);
+        if (!ctx->sync_c) {
+            free(ctx->ring[0].raw); free(ctx->ring[0].comp); free(ctx->ring);
+            return -1;
+        }
+        return 0;
     }
 
     InitializeCriticalSection(&ctx->cs);
@@ -474,6 +493,20 @@ static int gz_enc_submit_current(gz_enc_ctx *ctx, farc_buf_writer *bw, bool is_f
     gz_enc_slot *cur = &ctx->ring[ctx->tail % (size_t)ctx->ring_size];
     if (!is_final && cur->raw_len == 0) return 0;
 
+    if (ctx->sync_mode) {
+        uint32_t crc = (cur->raw_len > 0) ? libdeflate_crc32(0, cur->raw, cur->raw_len) : 0;
+        size_t csz = is_final
+            ? libdeflate_deflate_compress(ctx->sync_c, cur->raw, cur->raw_len, cur->comp, cur->comp_cap)
+            : libdeflate_deflate_compress_sync(ctx->sync_c, cur->raw, cur->raw_len, cur->comp, cur->comp_cap);
+        if (csz == 0 || farc_bw_write(bw, cur->comp, csz) != 0) return -1;
+        if (ctx->chunks_written == 0) ctx->total_crc = crc;
+        else if (cur->raw_len > 0) ctx->total_crc = farc_crc32_combine(ctx->total_crc, crc, cur->raw_len);
+        ctx->total_raw += cur->raw_len;
+        ctx->chunks_written++;
+        cur->raw_len = 0;
+        return 0;
+    }
+
     EnterCriticalSection(&ctx->cs);
     cur->is_final = is_final;
     cur->state = 1;
@@ -487,15 +520,18 @@ static int gz_enc_submit_current(gz_enc_ctx *ctx, farc_buf_writer *bw, bool is_f
 static int gz_enc_finish(gz_enc_ctx *ctx, farc_buf_writer *bw, bool had_error) {
     int rc = had_error ? -1 : 0;
     if (rc == 0) rc = gz_enc_submit_current(ctx, bw, true);
-    if (rc == 0) rc = gz_enc_drain(ctx, bw, true);
+    if (!ctx->sync_mode) {
+        if (rc == 0) rc = gz_enc_drain(ctx, bw, true);
 
-    EnterCriticalSection(&ctx->cs);
-    ctx->stop = true;
-    WakeAllConditionVariable(&ctx->cv_work);
-    LeaveCriticalSection(&ctx->cs);
+        EnterCriticalSection(&ctx->cs);
+        ctx->stop = true;
+        WakeAllConditionVariable(&ctx->cv_work);
+        LeaveCriticalSection(&ctx->cs);
 
-    WaitForMultipleObjects((DWORD)ctx->n_workers, ctx->workers, TRUE, INFINITE);
-    for (int i = 0; i < ctx->n_workers; i++) CloseHandle(ctx->workers[i]);
+        WaitForMultipleObjects((DWORD)ctx->n_workers, ctx->workers, TRUE, INFINITE);
+        for (int i = 0; i < ctx->n_workers; i++) CloseHandle(ctx->workers[i]);
+        DeleteCriticalSection(&ctx->cs);
+    }
 
     if (rc == 0) {
         uint8_t ftr[8];
@@ -504,7 +540,7 @@ static int gz_enc_finish(gz_enc_ctx *ctx, farc_buf_writer *bw, bool had_error) {
         if (farc_bw_write(bw, ftr, 8) != 0) rc = -1;
     }
 
-    DeleteCriticalSection(&ctx->cs);
+    if (ctx->sync_c) libdeflate_free_compressor(ctx->sync_c);
     for (int i = 0; i < ctx->ring_size; i++) {
         free(ctx->ring[i].raw);
         free(ctx->ring[i].comp);
@@ -545,7 +581,8 @@ static int zst_writer_init_ex(zst_writer *zw, HANDLE hout, int level, int thread
     }
 
     if (codec == FARC_TAR_GZIP) {
-        if (gz_enc_init(&zw->gz, &zw->bw, level, threads) != 0) {
+        int gz_threads = (est_bytes < GZ_CHUNK_SIZE) ? 1 : threads;
+        if (gz_enc_init(&zw->gz, &zw->bw, level, gz_threads) != 0) {
             farc_bw_free(&zw->bw);
             return -1;
         }
@@ -925,6 +962,8 @@ typedef struct {
     seek_dec_slot *ring;
     int ring_size;
     int n_workers;
+    bool sync_mode;
+    struct libdeflate_compressor *sync_c;
     HANDLE *workers;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv_ready;
@@ -1304,86 +1343,33 @@ static int small_pool_finish(small_write_pool *p) {
 }
 
 /* =========================================================================
- * UNIFIED STREAM READER (Zstd / Seekable Zstd / Capped Multi-Member Gzip / Raw TAR)
+ * UNIFIED STREAM READER (Zstd / Seekable Zstd / Hybrid Streaming Gzip / Raw TAR)
  * ========================================================================= */
 
-static int gzip_decompress_all_capped(const uint8_t *in, size_t in_size,
-                                      uint8_t **out_buf_ret, size_t *out_len_ret) {
-    *out_buf_ret = NULL;
-    *out_len_ret = 0;
-    if (!in || in_size < 18 || in[0] != 0x1F || in[1] != 0x8B) {
-        farc_set_error("not a valid gzip stream");
-        fprintf(stderr, "farc: not a valid gzip stream\n");
-        return -1;
-    }
+static bool try_gzip_fast_avx2(const uint8_t *in, size_t in_size,
+                               uint8_t **out_buf_ret, size_t *out_len_ret) {
+    if (!in || in_size < 18 || in_size > (size_t)GZIP_FAST_IN_MAX) return false;
+    if (in[0] != 0x1F || in[1] != 0x8B) return false;
+    uint32_t isize_hint = farc_rd32(in + in_size - 4);
+    if (isize_hint == 0 || (uint64_t)isize_hint > GZIP_FAST_OUT_MAX) return false;
+    if ((uint64_t)isize_hint > FARC_MAX((uint64_t)in_size * 16ULL, 2ULL * 1024ULL * 1024ULL)) return false;
 
     struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
-    if (!d) return -1;
-
-    uint32_t isize_hint = farc_rd32(in + in_size - 4);
-    uint64_t smart_cap = FARC_MAX((uint64_t)in_size * 4ULL, 256ULL * 1024ULL);
-    if (isize_hint > 0 && (uint64_t)isize_hint <= GZIP_INMEM_MAX_BYTES &&
-        (uint64_t)isize_hint <= FARC_MAX((uint64_t)in_size * 16ULL, 4ULL * 1024ULL * 1024ULL)) {
-        smart_cap = (uint64_t)isize_hint + 64ULL;
-    }
-    if (smart_cap > GZIP_INMEM_MAX_BYTES) smart_cap = GZIP_INMEM_MAX_BYTES;
-    size_t cap = (size_t)smart_cap;
+    if (!d) return false;
+    size_t cap = (size_t)isize_hint + 64;
     uint8_t *out = (uint8_t *)malloc(cap);
-    if (!out) {
-        libdeflate_free_decompressor(d);
-        return -1;
-    }
+    if (!out) { libdeflate_free_decompressor(d); return false; }
 
-    size_t in_off = 0;
-    size_t out_len = 0;
-    int rc = 0;
-    while (in_off < in_size) {
-        size_t consumed = 0, produced = 0;
-        enum libdeflate_result res = libdeflate_gzip_decompress_ex(
-            d, in + in_off, in_size - in_off,
-            out + out_len, cap - out_len, &consumed, &produced);
-        if (res == LIBDEFLATE_SUCCESS) {
-            if (consumed == 0) {
-                farc_set_error("corrupt gzip stream (zero-length member)");
-                fprintf(stderr, "farc: corrupt gzip stream\n");
-                rc = -1;
-                break;
-            }
-            in_off += consumed;
-            out_len += produced;
-        } else if (res == LIBDEFLATE_INSUFFICIENT_SPACE) {
-            if (cap >= (size_t)GZIP_INMEM_MAX_BYTES) {
-                farc_set_error("gzip uncompressed size exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)");
-                fprintf(stderr, "farc: gzip uncompressed size exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)\n");
-                rc = -1;
-                break;
-            }
-            size_t ncap = (cap > (size_t)(GZIP_INMEM_MAX_BYTES / 2ULL))
-                ? (size_t)GZIP_INMEM_MAX_BYTES : (cap * 2);
-            uint8_t *nb = (uint8_t *)realloc(out, ncap);
-            if (!nb) {
-                farc_set_error("out of memory while decompressing gzip stream");
-                rc = -1;
-                break;
-            }
-            out = nb;
-            cap = ncap;
-        } else {
-            farc_set_error("corrupt or invalid gzip stream");
-            fprintf(stderr, "farc: corrupt or invalid gzip stream\n");
-            rc = -1;
-            break;
-        }
-    }
-
+    size_t consumed = 0, produced = 0;
+    enum libdeflate_result res = libdeflate_gzip_decompress_ex(d, in, in_size, out, cap, &consumed, &produced);
     libdeflate_free_decompressor(d);
-    if (rc != 0) {
-        free(out);
-        return -1;
+    if (res == LIBDEFLATE_SUCCESS && consumed == in_size) {
+        *out_buf_ret = out;
+        *out_len_ret = produced;
+        return true;
     }
-    *out_buf_ret = out;
-    *out_len_ret = out_len;
-    return 0;
+    free(out);
+    return false;
 }
 
 typedef struct {
@@ -1396,13 +1382,14 @@ typedef struct {
     bool parallel_seek;
     seek_dec_ctx seek_dec;
     ZSTD_DCtx *dctx;
-    uint8_t *gz_buf;
+    uint8_t *gz_buf;      /* populated only on <=16 MB single-member AVX2 fast path */
     size_t gz_len;
     bool gz_served;
+    farc_gz_stream *gzs;  /* unlimited streaming RFC 1952 decoder (~320 KB RAM) */
     uint8_t *in_buf;
     size_t in_cap;
     ZSTD_inBuffer zin;
-    uint8_t *out_buf; /* owned buffer (ZSTD), gz_buf (GZIP), mmap/in_buf view (RAW), or seek slot */
+    uint8_t *out_buf; /* owned buffer (ZSTD / streaming GZIP), gz_buf (fast GZIP), mmap/in_buf (RAW), or seek slot */
     size_t out_cap;
     size_t out_pos;
     size_t out_len;
@@ -1417,47 +1404,6 @@ static int zst_reader_init_ex(zst_reader *zr, HANDLE hin, int threads, farc_tar_
 
     LARGE_INTEGER fsz;
     bool has_size = GetFileSizeEx(hin, &fsz) != 0;
-
-    if (codec == FARC_TAR_GZIP) {
-        if (!has_size || fsz.QuadPart < 18) {
-            farc_set_error("not a valid gzip stream");
-            fprintf(stderr, "farc: not a valid gzip stream\n");
-            return -1;
-        }
-        if ((uint64_t)fsz.QuadPart > GZIP_INMEM_MAX_BYTES) {
-            farc_set_error("gzip file exceeds 512 MB in-memory limit (use tar.exe for multi-GB .gz or farc --seekable .zst)");
-            fprintf(stderr, "farc: gzip file exceeds 512 MB in-memory limit\n");
-            return -1;
-        }
-        size_t in_sz = (size_t)fsz.QuadPart;
-        const uint8_t *src = NULL;
-        uint8_t *tmp_in = NULL;
-        zr->hmap = CreateFileMappingW(hin, NULL, PAGE_READONLY, 0, 0, NULL);
-        if (zr->hmap) {
-            zr->mmap_base = (const uint8_t *)MapViewOfFile(zr->hmap, FILE_MAP_READ, 0, 0, 0);
-            if (zr->mmap_base) {
-                zr->mmap_size = (uint64_t)in_sz;
-                src = zr->mmap_base;
-            } else {
-                CloseHandle(zr->hmap);
-                zr->hmap = NULL;
-            }
-        }
-        if (!src) {
-            tmp_in = (uint8_t *)malloc(in_sz);
-            size_t got = 0;
-            if (!tmp_in || !farc_read_all(hin, tmp_in, in_sz, &got) || got != in_sz) {
-                free(tmp_in);
-                return -1;
-            }
-            src = tmp_in;
-        }
-        int rc = gzip_decompress_all_capped(src, in_sz, &zr->gz_buf, &zr->gz_len);
-        free(tmp_in);
-        if (zr->mmap_base) { UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL; }
-        if (zr->hmap) { CloseHandle(zr->hmap); zr->hmap = NULL; }
-        return rc;
-    }
 
     if (has_size && fsz.QuadPart > 0 && (uint64_t)fsz.QuadPart <= (1ULL << 34)) {
         zr->hmap = CreateFileMappingW(hin, NULL, PAGE_READONLY, 0, 0, NULL);
@@ -1481,6 +1427,34 @@ static int zst_reader_init_ex(zst_reader *zr, HANDLE hin, int threads, farc_tar_
                 zr->hmap = NULL;
             }
         }
+    }
+
+    if (codec == FARC_TAR_GZIP) {
+        if (!has_size || fsz.QuadPart < 18) {
+            farc_set_error("not a valid gzip stream");
+            fprintf(stderr, "farc: not a valid gzip stream\n");
+            if (zr->mmap_base) { UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL; }
+            if (zr->hmap) { CloseHandle(zr->hmap); zr->hmap = NULL; }
+            return -1;
+        }
+        /* Fast AVX2 single-pass path for small single-member .gz (<=4 MB in, <=16 MB out) */
+        if (zr->mmap_base && try_gzip_fast_avx2(zr->mmap_base, (size_t)zr->mmap_size, &zr->gz_buf, &zr->gz_len)) {
+            UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL;
+            CloseHandle(zr->hmap); zr->hmap = NULL;
+            return 0;
+        }
+        /* Unlimited streaming RFC 1952 path (bounded ~320 KB RAM, handles multi-GB .gz & multi-member) */
+        zr->gzs = farc_gz_stream_open(hin, zr->mmap_base, zr->mmap_size);
+        zr->out_cap = ZST_DEC_OUT_SIZE;
+        zr->out_buf = (uint8_t *)malloc(zr->out_cap);
+        if (!zr->gzs || !zr->out_buf) {
+            farc_gz_stream_close(zr->gzs); zr->gzs = NULL;
+            free(zr->out_buf); zr->out_buf = NULL;
+            if (zr->mmap_base) { UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL; }
+            if (zr->hmap) { CloseHandle(zr->hmap); zr->hmap = NULL; }
+            return -1;
+        }
+        return 0;
     }
 
     if (codec == FARC_TAR_RAW) {
@@ -1524,7 +1498,12 @@ static int zst_reader_init_ex(zst_reader *zr, HANDLE hin, int threads, farc_tar_
 
 static void zst_reader_free(zst_reader *zr) {
     if (zr->codec == FARC_TAR_GZIP) {
-        free(zr->gz_buf);
+        if (zr->gzs) {
+            farc_gz_stream_close(zr->gzs);
+            free(zr->out_buf);
+        } else {
+            free(zr->gz_buf);
+        }
     } else if (zr->codec == FARC_TAR_RAW) {
         free(zr->in_buf);
     } else if (zr->parallel_seek) {
@@ -1540,6 +1519,15 @@ static void zst_reader_free(zst_reader *zr) {
 
 static int zst_reader_refill(zst_reader *zr) {
     if (zr->codec == FARC_TAR_GZIP) {
+        if (zr->gzs) {
+            zr->out_pos = 0;
+            zr->out_len = 0;
+            size_t got = 0;
+            int r = farc_gz_stream_read(zr->gzs, zr->out_buf, zr->out_cap, &got);
+            if (r < 0) { zr->error = true; return -1; }
+            zr->out_len = got;
+            return got > 0 ? 1 : 0;
+        }
         if (zr->gz_served || zr->gz_len == 0) {
             zr->out_pos = zr->out_len = 0;
             return 0;
@@ -1732,7 +1720,7 @@ static int zst_reader_skip(zst_reader *zr, uint64_t len) {
     return 0;
 }
 
-static int zst_reader_copy_large_async(zst_reader *zr, HANDLE hout, uint64_t len) {
+static int zst_reader_copy_large_async(zst_reader *zr, HANDLE hout, uint64_t len, farc_sha256_ctx *sctx) {
     async_big_writer aw;
     if (async_bw_start(&aw, hout) != 0) return -1;
 
@@ -1743,6 +1731,7 @@ static int zst_reader_copy_large_async(zst_reader *zr, HANDLE hout, uint64_t len
         uint8_t *slot = async_bw_acquire(&aw);
         if (!slot) { rc = -1; break; }
         memcpy(slot, zr->out_buf + zr->out_pos, take);
+        if (sctx) farc_sha256_update(sctx, slot, take);
         zr->out_pos += take;
         len -= take;
         if (async_bw_submit(&aw, take) != 0) rc = -1;
@@ -1760,6 +1749,7 @@ static int zst_reader_copy_large_async(zst_reader *zr, HANDLE hout, uint64_t len
             filled += got;
         }
         if (rc == 0) {
+            if (sctx) farc_sha256_update(sctx, slot, filled);
             len -= filled;
             if (async_bw_submit(&aw, filled) != 0) rc = -1;
         }
@@ -2286,6 +2276,9 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
 
     small_write_pool spool;
     bool spool_active = false;
+    size_t small_extracted = 0;
+    int ctx_lines = opts ? opts->context_lines : 0;
+    farc_hash_list *hash_out = (op == TAR_OP_EXTRACT && opts && opts->emit_sha256) ? opts->hash_out : NULL;
 
     if (op == TAR_OP_LIST) {
         if (json_mode) {
@@ -2474,11 +2467,22 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                                         farc_json_print_str(stdout, name);
                                         fprintf(stdout, ",\"line\":%llu,\"text\":", (unsigned long long)line_no);
                                         farc_json_print_str_n(stdout, (const char *)(buf + cur), cap_len);
+                                        if (ctx_lines > 0) {
+                                            farc_emit_grep_context_json(stdout, buf, slen, cur, line_end, ctx_lines);
+                                        }
                                         fputc('}', stdout);
                                     } else {
+                                        if (ctx_lines > 0) {
+                                            farc_emit_grep_context_text(stdout, name, buf, slen, cur, line_end,
+                                                                        line_no, ctx_lines, false);
+                                        }
                                         printf("%s:%llu:", name, (unsigned long long)line_no);
                                         fwrite(buf + cur, 1, cap_len, stdout);
                                         putchar('\n');
+                                        if (ctx_lines > 0) {
+                                            farc_emit_grep_context_text(stdout, name, buf, slen, cur, line_end,
+                                                                        line_no, ctx_lines, true);
+                                        }
                                     }
                                     match_count++;
                                 }
@@ -2531,7 +2535,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                         }
                         if (rc != 0) {
                             free(out_path);
-                        } else if (size <= SMALL_EXTRACT_LIMIT && threads > 1) {
+                        } else if (size <= SMALL_EXTRACT_LIMIT && threads > 1 && small_extracted >= 16) {
                             if (!spool_active) {
                                 if (small_pool_init(&spool, threads) != 0) { free(out_path); rc = -1; }
                                 else spool_active = true;
@@ -2547,9 +2551,15 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                                 if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) {
                                     free(fbuf); free(out_path); rc = -1;
                                 }
+                                if (rc == 0 && hash_out) {
+                                    char hex[65];
+                                    farc_sha256_hex(fbuf ? fbuf : (const uint8_t *)"", (size_t)size, hex);
+                                    farc_hash_list_add(hash_out, name, out_path, size, hex);
+                                }
                                 if (rc == 0 && small_pool_push(&spool, out_path, fbuf, (size_t)size, mtime) != 0) {
                                     rc = -1;
                                 }
+                                small_extracted++;
                             }
                         } else {
                             wchar_t *wp = farc_utf8_to_wide_path(out_path);
@@ -2558,18 +2568,42 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                                            : INVALID_HANDLE_VALUE;
                             if (hf == INVALID_HANDLE_VALUE) { rc = -1; }
                             else {
+                                char hex[65];
+                                bool computed_hash = false;
                                 if (size >= SMALL_EXTRACT_LIMIT) {
-                                    if (zst_reader_copy_large_async(&zr, hf, size) != 0) rc = -1;
+                                    farc_sha256_ctx sctx;
+                                    if (hash_out) farc_sha256_init(&sctx);
+                                    if (zst_reader_copy_large_async(&zr, hf, size, hash_out ? &sctx : NULL) != 0) rc = -1;
+                                    else if (hash_out) {
+                                        uint8_t dig[32];
+                                        farc_sha256_final(&sctx, dig);
+                                        farc_sha256_to_hex(dig, hex);
+                                        computed_hash = true;
+                                    }
                                 } else if (size > 0) {
                                     uint8_t *tmp = (uint8_t *)malloc((size_t)size);
                                     if (!tmp || zst_reader_read_exact(&zr, tmp, (size_t)size, NULL) != 0 ||
                                         !farc_write_all(hf, tmp, (size_t)size)) rc = -1;
+                                    else if (hash_out) {
+                                        farc_sha256_hex(tmp, (size_t)size, hex);
+                                        computed_hash = true;
+                                    }
                                     free(tmp);
+                                    small_extracted++;
+                                } else {
+                                    if (hash_out) {
+                                        farc_sha256_hex("", 0, hex);
+                                        computed_hash = true;
+                                    }
+                                    small_extracted++;
                                 }
                                 if (rc == 0 && mtime > 0) farc_set_file_mtime_ft(hf, farc_unix_to_filetime(mtime));
                                 CloseHandle(hf);
                                 if (rc != 0 && wp) DeleteFileW(wp);
                                 if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) rc = -1;
+                                if (rc == 0 && computed_hash) {
+                                    farc_hash_list_add(hash_out, name, out_path, size, hex);
+                                }
                             }
                             free(wp);
                             free(out_path);
@@ -2738,6 +2772,9 @@ static int single_file_decompress(const char *archive_path, const char *out_dir,
 
     HANDLE hout = INVALID_HANDLE_VALUE;
     wchar_t *wout = NULL;
+    char *saved_name = NULL;
+    char *saved_path = NULL;
+    farc_hash_list *hash_out = (!test_only && opts && opts->emit_sha256) ? opts->hash_out : NULL;
     if (!test_only) {
         const char *base = archive_path;
         for (const char *p = archive_path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
@@ -2759,22 +2796,28 @@ static int single_file_decompress(const char *archive_path, const char *out_dir,
         char *out_path = farc_join_path(out_dir, safe_fname);
         if (!out_path) { CloseHandle(hin); return -1; }
         wout = farc_utf8_to_wide_path(out_path);
+        if (hash_out) { saved_name = farc_strdup(safe_fname); saved_path = farc_strdup(out_path); }
         free(out_path);
-        if (!wout) { CloseHandle(hin); return -1; }
+        if (!wout) { free(saved_name); free(saved_path); CloseHandle(hin); return -1; }
         hout = CreateFileW(wout, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-        if (hout == INVALID_HANDLE_VALUE) { free(wout); CloseHandle(hin); return -1; }
+        if (hout == INVALID_HANDLE_VALUE) { free(saved_name); free(saved_path); free(wout); CloseHandle(hin); return -1; }
     }
 
     zst_reader zr;
     if (zst_reader_init_ex(&zr, hin, threads, codec) != 0) {
         if (hout != INVALID_HANDLE_VALUE) { CloseHandle(hout); if (wout) DeleteFileW(wout); }
+        free(saved_name); free(saved_path);
         free(wout);
         CloseHandle(hin);
         return -1;
     }
 
     int rc = 0;
+    uint64_t total_written = 0;
+    farc_sha256_ctx sctx;
+    if (hash_out) farc_sha256_init(&sctx);
+
     if (hout == INVALID_HANDLE_VALUE) {
         for (;;) {
             int r = zst_reader_refill(&zr);
@@ -2792,6 +2835,8 @@ static int single_file_decompress(const char *archive_path, const char *out_dir,
                 int r = zst_reader_decode_into(&zr, slot, ASYNC_CHUNK_SIZE, &got);
                 if (r < 0) { rc = -1; break; }
                 if (r == 0) break;
+                if (hash_out) farc_sha256_update(&sctx, slot, got);
+                total_written += got;
                 if (async_bw_submit(&aw, got) != 0) { rc = -1; break; }
             }
             if (async_bw_finish(&aw) != 0) rc = -1;
@@ -2802,7 +2847,14 @@ static int single_file_decompress(const char *archive_path, const char *out_dir,
     if (hout != INVALID_HANDLE_VALUE) {
         CloseHandle(hout);
         if (rc != 0 && wout) DeleteFileW(wout);
+        else if (rc == 0 && hash_out) {
+            uint8_t dig[32]; char hex[65];
+            farc_sha256_final(&sctx, dig);
+            farc_sha256_to_hex(dig, hex);
+            farc_hash_list_add(hash_out, saved_name, saved_path, total_written, hex);
+        }
     }
+    free(saved_name); free(saved_path);
     free(wout);
     CloseHandle(hin);
     return rc;
@@ -2904,11 +2956,341 @@ static int single_file_cat(const char *archive_path, const farc_opts *opts, farc
     return rc;
 }
 
+/* =========================================================================
+ * TRUE MULTI-CORE PARALLEL WORKER-SIDE GREP FOR SEEKABLE .ZST
+ * ========================================================================= */
+
+typedef struct {
+    uint64_t rel_line; /* 0-based line index inside frame (strictly interior lines) */
+    char *text;
+    size_t len;
+} seek_grep_hit;
+
+typedef struct {
+    uint64_t nl_count;
+    bool has_nl;
+    bool error;
+    uint8_t *head;
+    size_t head_len;
+    uint8_t *tail;
+    size_t tail_len;
+    seek_grep_hit *hits;
+    size_t hit_count;
+    size_t hit_cap;
+} seek_grep_frame_res;
+
+typedef struct {
+    const uint8_t *mmap_base;
+    const seek_table *st;
+    seek_grep_frame_res *res;
+    const uint8_t *needle;
+    size_t needle_len;
+    bool ignore_case;
+    size_t max_matches;
+    volatile LONG next_frame;
+    volatile LONG errors;
+} seek_grep_ctx;
+
+static void sg_add_hit(seek_grep_frame_res *r, uint64_t rel_line, const uint8_t *p, size_t len) {
+    if (r->hit_count == r->hit_cap) {
+        size_t ncap = r->hit_cap ? r->hit_cap * 2 : 16;
+        seek_grep_hit *nh = (seek_grep_hit *)realloc(r->hits, ncap * sizeof(*nh));
+        if (!nh) return;
+        r->hits = nh;
+        r->hit_cap = ncap;
+    }
+    size_t cap_len = FARC_MIN(len, (size_t)400);
+    char *cp = (char *)malloc(cap_len + 1);
+    if (!cp) return;
+    memcpy(cp, p, cap_len);
+    cp[cap_len] = '\0';
+    r->hits[r->hit_count].rel_line = rel_line;
+    r->hits[r->hit_count].text = cp;
+    r->hits[r->hit_count].len = cap_len;
+    r->hit_count++;
+}
+
+static DWORD WINAPI seek_grep_worker(LPVOID arg) {
+    seek_grep_ctx *ctx = (seek_grep_ctx *)arg;
+    ZSTD_DCtx *dctx = ZSTD_createDCtx();
+    if (!dctx) { InterlockedIncrement(&ctx->errors); return 0; }
+
+    uint8_t *buf = NULL;
+    size_t buf_cap = 0;
+
+    for (;;) {
+        if (farc_atomic_load_long(&ctx->errors) > 0) break;
+        LONG fidx = InterlockedIncrement(&ctx->next_frame) - 1;
+        if ((uint32_t)fidx >= ctx->st->num_frames) break;
+
+        const seek_frame_info *fi = &ctx->st->frames[fidx];
+        seek_grep_frame_res *r = &ctx->res[fidx];
+        if (fi->decomp_size == 0) continue;
+
+        if (buf_cap < fi->decomp_size) {
+            uint8_t *nb = (uint8_t *)realloc(buf, fi->decomp_size);
+            if (!nb) { r->error = true; InterlockedIncrement(&ctx->errors); break; }
+            buf = nb;
+            buf_cap = fi->decomp_size;
+        }
+        size_t zrc = ZSTD_decompressDCtx(dctx, buf, fi->decomp_size,
+                                         ctx->mmap_base + fi->comp_off, fi->comp_size);
+        if (ZSTD_isError(zrc) || zrc != fi->decomp_size) {
+            r->error = true;
+            InterlockedIncrement(&ctx->errors);
+            break;
+        }
+
+        const uint8_t *first_nl = (const uint8_t *)memchr(buf, '\n', zrc);
+        if (!first_nl) {
+            /* Entire frame has zero newlines: store in head for boundary stitching */
+            r->has_nl = false;
+            r->nl_count = 0;
+            size_t hlen = FARC_MIN(zrc, (size_t)65536);
+            r->head = (uint8_t *)malloc(hlen);
+            if (r->head) { memcpy(r->head, buf, hlen); r->head_len = hlen; }
+            continue;
+        }
+
+        r->has_nl = true;
+        size_t first_off = (size_t)(first_nl - buf);
+        if (fidx > 0 && first_off > 0) {
+            size_t hlen = FARC_MIN(first_off, (size_t)65536);
+            r->head = (uint8_t *)malloc(hlen);
+            if (r->head) { memcpy(r->head, buf, hlen); r->head_len = hlen; }
+        }
+
+        /* Find last newline in frame */
+        const uint8_t *last_nl = first_nl;
+        for (size_t k = zrc; k-- > first_off; ) {
+            if (buf[k] == '\n') { last_nl = buf + k; break; }
+        }
+        size_t last_off = (size_t)(last_nl - buf);
+        size_t tail_len = zrc - (last_off + 1);
+        if ((uint32_t)(fidx + 1) < ctx->st->num_frames && tail_len > 0) {
+            size_t tcap = FARC_MIN(tail_len, (size_t)65536);
+            r->tail = (uint8_t *)malloc(tcap);
+            if (r->tail) { memcpy(r->tail, buf + last_off + 1, tcap); r->tail_len = tcap; }
+        }
+
+        /* Interior scan range:
+         * - fidx == 0: starts at 0 (includes first line)
+         * - fidx > 0:  starts at first_off + 1 (skips boundary head line)
+         * - ends at last_off + 1 (or zrc for last frame if trailing line has no '\n') */
+        size_t scan_start = (fidx == 0) ? 0 : (first_off + 1);
+        size_t scan_end = ((uint32_t)(fidx + 1) == ctx->st->num_frames) ? zrc : (last_off + 1);
+
+        bool may_match = (scan_end > scan_start) &&
+            (farc_memmem_ci(buf + scan_start, scan_end - scan_start,
+                            ctx->needle, ctx->needle_len, ctx->ignore_case) != NULL);
+
+        uint64_t nls = (fidx == 0) ? 0 : 1; /* count first_nl when skipped */
+        size_t pos = scan_start;
+        if (!may_match) {
+            while (pos < scan_end) {
+                const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', scan_end - pos);
+                if (!nl) break;
+                nls++;
+                pos = (size_t)(nl - buf) + 1;
+            }
+        } else {
+            uint64_t rel = (fidx == 0) ? 0 : 1;
+            while (pos < scan_end) {
+                const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', scan_end - pos);
+                size_t lend = nl ? (size_t)(nl - buf) : scan_end;
+                size_t llen = lend - pos;
+                if (llen > 0 && buf[pos + llen - 1] == '\r') llen--;
+                if (farc_memmem_ci(buf + pos, llen, ctx->needle, ctx->needle_len, ctx->ignore_case)) {
+                    if (ctx->max_matches == 0 || r->hit_count <= ctx->max_matches) {
+                        sg_add_hit(r, rel, buf + pos, llen);
+                    }
+                }
+                if (nl) { nls++; rel++; pos = lend + 1; }
+                else break;
+            }
+        }
+        r->nl_count = nls;
+    }
+
+    free(buf);
+    ZSTD_freeDCtx(dctx);
+    return 0;
+}
+
+static int seek_parallel_grep_file(const char *archive_path, const uint8_t *mmap_base,
+                                   const seek_table *st, const char *pattern,
+                                   const farc_opts *opts, int threads, double t0) {
+    bool json_mode = opts && opts->json_mode != 0;
+    bool ignore_case = opts && opts->ignore_case != 0;
+    size_t max_lim = opts ? opts->max_matches : 0;
+
+    seek_grep_frame_res *res = (seek_grep_frame_res *)calloc(st->num_frames, sizeof(*res));
+    if (!res) return -1;
+
+    int nthreads = (int)FARC_MIN((uint32_t)threads, st->num_frames);
+    if (nthreads < 1) nthreads = 1;
+
+    seek_grep_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mmap_base = mmap_base;
+    ctx.st = st;
+    ctx.res = res;
+    ctx.needle = (const uint8_t *)pattern;
+    ctx.needle_len = strlen(pattern);
+    ctx.ignore_case = ignore_case;
+    ctx.max_matches = max_lim;
+
+    HANDLE *workers = (HANDLE *)malloc((size_t)nthreads * sizeof(HANDLE));
+    if (!workers) { free(res); return -1; }
+    for (int i = 0; i < nthreads; i++) {
+        workers[i] = CreateThread(NULL, 0, seek_grep_worker, &ctx, 0, NULL);
+    }
+    WaitForMultipleObjects((DWORD)nthreads, workers, TRUE, INFINITE);
+    for (int i = 0; i < nthreads; i++) CloseHandle(workers[i]);
+    free(workers);
+
+    int rc = (farc_atomic_load_long(&ctx.errors) > 0) ? -1 : 0;
+    if (rc == 0) {
+        if (json_mode) {
+            fputs("{\"ok\":true,\"format\":\"zst\",\"seekable\":true,\"archive\":", stdout);
+            farc_json_print_str(stdout, archive_path);
+            fputs(",\"pattern\":", stdout);
+            farc_json_print_str(stdout, pattern);
+            fputs(",\"matches\":[", stdout);
+        }
+
+        uint64_t base_line = 1;
+        size_t match_count = 0;
+        bool truncated = false;
+        size_t carry_cap = 65536, carry_len = 0;
+        uint8_t *carry = (uint8_t *)malloc(carry_cap);
+
+        for (uint32_t i = 0; i < st->num_frames && !truncated; i++) {
+            const seek_grep_frame_res *r = &res[i];
+            if (i > 0) {
+                /* Stitch boundary line from prev frame's tail + current frame's head */
+                if (!r->has_nl) {
+                    if (r->head_len > 0 && carry) {
+                        if (carry_len + r->head_len <= carry_cap) {
+                            memcpy(carry + carry_len, r->head, r->head_len);
+                            carry_len += r->head_len;
+                        }
+                    }
+                    continue;
+                }
+                if (carry_len > 0 || r->head_len > 0) {
+                    size_t tot = carry_len + r->head_len;
+                    if (carry && tot > carry_cap) {
+                        uint8_t *nb = (uint8_t *)realloc(carry, tot);
+                        if (nb) { carry = nb; carry_cap = tot; }
+                    }
+                    if (carry && tot <= carry_cap) {
+                        if (r->head_len > 0) memcpy(carry + carry_len, r->head, r->head_len);
+                        size_t blen = tot;
+                        if (blen > 0 && carry[blen - 1] == '\r') blen--;
+                        if (farc_memmem_ci(carry, blen, ctx.needle, ctx.needle_len, ignore_case)) {
+                            if (max_lim > 0 && match_count >= max_lim) {
+                                truncated = true;
+                            } else {
+                                size_t cap_len = FARC_MIN(blen, (size_t)400);
+                                if (json_mode) {
+                                    if (match_count > 0) fputc(',', stdout);
+                                    fprintf(stdout, "{\"line\":%llu,\"text\":", (unsigned long long)base_line);
+                                    farc_json_print_str_n(stdout, (const char *)carry, cap_len);
+                                    fputc('}', stdout);
+                                } else {
+                                    printf("%llu:", (unsigned long long)base_line);
+                                    fwrite(carry, 1, cap_len, stdout);
+                                    putchar('\n');
+                                }
+                                match_count++;
+                            }
+                        }
+                    }
+                    carry_len = 0;
+                }
+            }
+
+            /* Emit strictly interior hits from frame i */
+            for (size_t h = 0; h < r->hit_count && !truncated; h++) {
+                if (max_lim > 0 && match_count >= max_lim) {
+                    truncated = true;
+                    break;
+                }
+                uint64_t lno = base_line + r->hits[h].rel_line;
+                if (json_mode) {
+                    if (match_count > 0) fputc(',', stdout);
+                    fprintf(stdout, "{\"line\":%llu,\"text\":", (unsigned long long)lno);
+                    farc_json_print_str_n(stdout, r->hits[h].text, r->hits[h].len);
+                    fputc('}', stdout);
+                } else {
+                    printf("%llu:", (unsigned long long)lno);
+                    fwrite(r->hits[h].text, 1, r->hits[h].len, stdout);
+                    putchar('\n');
+                }
+                match_count++;
+            }
+
+            base_line += r->nl_count;
+            if (r->tail_len > 0 && carry) {
+                if (r->tail_len > carry_cap) {
+                    uint8_t *nb = (uint8_t *)realloc(carry, r->tail_len);
+                    if (nb) { carry = nb; carry_cap = r->tail_len; }
+                }
+                if (r->tail_len <= carry_cap) {
+                    memcpy(carry, r->tail, r->tail_len);
+                    carry_len = r->tail_len;
+                }
+            }
+        }
+
+        if (!truncated && carry_len > 0 && carry) {
+            if (carry[carry_len - 1] == '\r') carry_len--;
+            if (farc_memmem_ci(carry, carry_len, ctx.needle, ctx.needle_len, ignore_case)) {
+                if (max_lim > 0 && match_count >= max_lim) truncated = true;
+                else {
+                    size_t cap_len = FARC_MIN(carry_len, (size_t)400);
+                    if (json_mode) {
+                        if (match_count > 0) fputc(',', stdout);
+                        fprintf(stdout, "{\"line\":%llu,\"text\":", (unsigned long long)base_line);
+                        farc_json_print_str_n(stdout, (const char *)carry, cap_len);
+                        fputc('}', stdout);
+                    } else {
+                        printf("%llu:", (unsigned long long)base_line);
+                        fwrite(carry, 1, cap_len, stdout);
+                        putchar('\n');
+                    }
+                    match_count++;
+                }
+            }
+        }
+        free(carry);
+
+        if (json_mode) {
+            double dt_ms = (farc_now_sec() - t0) * 1000.0;
+            fprintf(stdout, "],\"matches_found\":%zu,\"truncated\":%s,\"elapsed_ms\":%.2f}\n",
+                    match_count, truncated ? "true" : "false", dt_ms);
+        }
+    } else if (json_mode) {
+        farc_emit_json_error("parallel seekable zstd grep failed");
+    }
+
+    for (uint32_t i = 0; i < st->num_frames; i++) {
+        free(res[i].head);
+        free(res[i].tail);
+        for (size_t h = 0; h < res[i].hit_count; h++) free(res[i].hits[h].text);
+        free(res[i].hits);
+    }
+    free(res);
+    return rc;
+}
+
 static int single_file_grep(const char *archive_path, const char *pattern,
                             const farc_opts *opts, farc_tar_codec codec) {
     double t0 = farc_now_sec();
     int threads = (opts && opts->threads > 0) ? opts->threads : farc_get_cpu_count();
     bool json_mode = opts && opts->json_mode != 0;
+    int ctx_lines = opts ? opts->context_lines : 0;
     const char *fmt_str = (codec == FARC_TAR_GZIP) ? "gz" : "zst";
     wchar_t *warc = farc_utf8_to_wide_path(archive_path);
     if (!warc) return -1;
@@ -2919,6 +3301,31 @@ static int single_file_grep(const char *archive_path, const char *pattern,
         farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)GetLastError());
         if (json_mode) farc_emit_json_error("cannot open file");
         return -1;
+    }
+
+    /* Fast path: true multi-core worker-side grep for Seekable .zst! */
+    if (codec == FARC_TAR_ZSTD && threads > 1 && ctx_lines <= 0) {
+        LARGE_INTEGER fsz;
+        if (GetFileSizeEx(hin, &fsz) && fsz.QuadPart >= 17 && (uint64_t)fsz.QuadPart <= (1ULL << 34)) {
+            HANDLE hmap = CreateFileMappingW(hin, NULL, PAGE_READONLY, 0, 0, NULL);
+            if (hmap) {
+                const uint8_t *base = (const uint8_t *)MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 0);
+                if (base) {
+                    seek_table st;
+                    if (seek_table_parse(base, (uint64_t)fsz.QuadPart, &st) && st.num_frames >= 2) {
+                        int prc = seek_parallel_grep_file(archive_path, base, &st, pattern, opts, threads, t0);
+                        seek_table_free(&st);
+                        UnmapViewOfFile(base);
+                        CloseHandle(hmap);
+                        CloseHandle(hin);
+                        return prc;
+                    }
+                    seek_table_free(&st);
+                    UnmapViewOfFile(base);
+                }
+                CloseHandle(hmap);
+            }
+        }
     }
 
     zst_reader zr;

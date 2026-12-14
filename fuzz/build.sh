@@ -28,7 +28,7 @@ CTP="-O1 -g $TPF -DNDEBUG -fno-omit-frame-pointer"
 INC="-I$here/shim -I$root/src -I$root/third_party/libdeflate -I$root/third_party/zstd/lib"
 
 # ---- farc's own code (the fuzz subject) ----
-for f in win_fs zip_engine tarzst_engine; do
+for f in win_fs sha256 gz_stream zip_engine tarzst_engine; do
     $CC $CAPP $INC -c "$root/src/$f.c" -o "$obj/app_$f.o"
 done
 $CC $CSHIM -I"$here/shim" -c "$here/shim/win_shim.c" -o "$obj/shim.o"
@@ -55,7 +55,7 @@ for f in "$root"/third_party/zstd/lib/common/*.c \
     $CC $CTP $ZDEFS $ZINC -c "$f" -o "$obj/zstd_$b.o"
 done
 
-CORE="$obj/shim.o $obj/app_win_fs.o $obj/app_zip_engine.o $obj/app_tarzst_engine.o \
+CORE="$obj/shim.o $obj/app_win_fs.o $obj/app_sha256.o $obj/app_gz_stream.o $obj/app_zip_engine.o $obj/app_tarzst_engine.o \
 $obj/ld_*.o $obj/zstd_*.o"
 
 # ---- harnesses + seed generator ----

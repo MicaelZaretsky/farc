@@ -861,8 +861,95 @@ if (!$SkipTests) {
     }
     Write-Host "  [PASS] Strict 'farc x' rejects stray positional outdir without spilling files (JSON diagnostic)" -ForegroundColor Green
 
+    # 20. v1.2 Streaming Gzip (unlimited), grep -C, --sha256, Parallel Seekable Zst Grep & farc batch
+    # 20a. grep -C 1 --json (before/after context lines) on ZIP & TAR.GZ
+    $ctxSrc = "$work\ctx_src"
+    New-Item -ItemType Directory -Force -Path "$ctxSrc\src", "$ctxSrc\img" | Out-Null
+    [IO.File]::WriteAllText("$ctxSrc\src\a.c", "l1_before`nl2_CTX_MATCH_OK`nl3_after`nl4_tail`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllBytes("$ctxSrc\img\pic.png", [Text.Encoding]::ASCII.GetBytes("PNG_SHA_TEST_DATA_2026"))
+    $ctxZip = "$work\ctx.zip"; $ctxTgz = "$work\ctx.tar.gz"
+    & $farc a -q $ctxZip $ctxSrc; & $farc a -q $ctxTgz $ctxSrc
+    foreach ($ca in @($ctxZip, $ctxTgz)) {
+        $gc = (& $farc grep --json -C 1 --glob "*.c" $ca "CTX_MATCH_OK") | ConvertFrom-Json
+        if (!$gc.ok -or $gc.matches_found -ne 1 -or $gc.matches[0].line -ne 2 -or
+            $gc.matches[0].before[0] -ne 'l1_before' -or $gc.matches[0].after[0] -ne 'l3_after') {
+            throw "grep -C 1 failed on $ca"
+        }
+    }
+    Write-Host "  [PASS] 'farc grep -C 1 --json' context lines (before/after) on ZIP & TAR.GZ" -ForegroundColor Green
+
+    # 20b. Built-in --sha256 on selective extraction (ZIP & TAR.GZ)
+    $expSha = (Get-FileHash "$ctxSrc\img\pic.png" -Algorithm SHA256).Hash.ToLower()
+    foreach ($ca in @($ctxZip, $ctxTgz)) {
+        $shaOut = "$work\sha_out_$([IO.Path]::GetExtension($ca).Trim('.'))"
+        $xr = (& $farc x --json --sha256 --glob "*.png" $ca -o $shaOut) | ConvertFrom-Json
+        if (!$xr.ok -or $xr.files.Count -ne 1 -or $xr.files[0].sha256 -ne $expSha) {
+            throw "x --sha256 failed on $ca : got $($xr.files[0].sha256), exp $expSha"
+        }
+    }
+    Write-Host "  [PASS] Built-in 'farc x --sha256 --json --glob' verified against SHA-256" -ForegroundColor Green
+
+    # 20c. Unlimited streaming RFC 1951/1952 Gzip (>20 MB bypasses 16 MB AVX2 fast path) + corrupt CRC32 check
+    $s22Raw = "$work\stream22m.log"
+    $fs22 = [IO.File]::Create($s22Raw)
+    $blk22 = [Text.Encoding]::ASCII.GetBytes(("2026-12-14 level=INFO msg=stream_gz_padding_line_0123456789abcd`n") * 16384) # 1 MiB
+    for ($m = 0; $m -lt 21; $m++) { $fs22.Write($blk22, 0, $blk22.Length) }
+    $needle22 = [Text.Encoding]::ASCII.GetBytes("2026-12-14 level=FATAL msg=STREAM_GZ_22MB_MARKER_OK_777`n")
+    $fs22.Write($needle22, 0, $needle22.Length)
+    $fs22.Write($blk22, 0, $blk22.Length)
+    $fs22.Close()
+    $s22Gz = "$work\stream22m.log.gz"
+    & $farc a -q -l 1 $s22Gz $s22Raw
+    $g22 = (& $farc grep --json $s22Gz "STREAM_GZ_22MB_MARKER_OK_777") | ConvertFrom-Json
+    if (!$g22.ok -or $g22.matches_found -ne 1 -or $g22.matches[0].line -ne (21 * 16384 + 1)) {
+        throw "Streaming 22 MB .gz grep failed"
+    }
+    $s22Bad = "$work\stream22m_bad.log.gz"
+    $b22 = [IO.File]::ReadAllBytes($s22Gz); $b22[$b22.Length - 6] = $b22[$b22.Length - 6] -bxor 1
+    [IO.File]::WriteAllBytes($s22Bad, $b22)
+    $ErrorActionPreference = 'Continue'
+    $bad22Out = (& $farc t --json $s22Bad 2>$null | Out-String); $ecBad22 = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($ecBad22 -ne 1 -or !(($bad22Out | ConvertFrom-Json).error -match 'CRC32')) {
+        throw "Streaming .gz corrupt CRC32 check failed"
+    }
+    Write-Host "  [PASS] Unlimited streaming Gzip (>20 MB) grep + CRC32 verification" -ForegroundColor Green
+
+    # 20d. Parallel worker-side Seekable .zst grep (match spanning 2 MB frame boundary!)
+    $sbRaw = "$work\seek_bound.log"
+    $fsB = [IO.File]::Create($sbRaw)
+    $line64 = [Text.Encoding]::ASCII.GetBytes(("B" * 63) + "`n")
+    for ($bi = 0; $bi -lt 32767; $bi++) { $fsB.Write($line64, 0, 64) }
+    $span = [Text.Encoding]::ASCII.GetBytes(("X" * 54) + "FRAME_BOUNDARY_SPAN_OK`n")
+    $fsB.Write($span, 0, $span.Length)
+    for ($m = 0; $m -lt 6; $m++) { $fsB.Write($blk22, 0, $blk22.Length) }
+    $fsB.Close()
+    $sbZst = "$work\seek_bound.log.zst"
+    & $farc a -q --seekable -l 1 $sbZst $sbRaw
+    $gb = (& $farc grep --json $sbZst "FRAME_BOUNDARY_SPAN_OK") | ConvertFrom-Json
+    if (!$gb.ok -or !$gb.seekable -or $gb.matches_found -ne 1 -or $gb.matches[0].line -ne 32768) {
+        throw "Parallel Seekable .zst boundary-spanning grep failed"
+    }
+    Write-Host "  [PASS] Multi-core parallel Seekable .zst grep (exact 2 MB frame-boundary match #32768)" -ForegroundColor Green
+
+    # 20e. 'farc batch' NDJSON single-process dispatcher (mixed ok + error + follow-up)
+    $bOut = "$work\batch_out"
+    $bLines = @(
+        (@("l", "--json", $ctxZip) | ConvertTo-Json -Compress),
+        (@("grep", "--json", "-C", "1", "--glob", "*.c", $ctxZip, "CTX_MATCH_OK") | ConvertTo-Json -Compress),
+        (@("x", "--json", "--sha256", "--glob", "*.png", $ctxTgz, "-o", $bOut) | ConvertTo-Json -Compress),
+        (@("t", "--json", "$work\does_not_exist.zip") | ConvertTo-Json -Compress),
+        (@("grep", "--json", $sbZst, "FRAME_BOUNDARY_SPAN_OK") | ConvertTo-Json -Compress)
+    ) -join "`n"
+    $bRes = ($bLines | & $farc batch) | ForEach-Object { $_ | ConvertFrom-Json }
+    if ($bRes.Count -ne 5 -or !$bRes[0].ok -or !$bRes[1].ok -or $bRes[1].matches[0].before[0] -ne 'l1_before' -or
+        !$bRes[2].ok -or $bRes[2].files[0].sha256 -ne $expSha -or $bRes[3].ok -or !$bRes[4].ok -or $bRes[4].matches[0].line -ne 32768) {
+        throw "farc batch NDJSON verification failed"
+    }
+    Write-Host "  [PASS] 'farc batch' NDJSON persistent single-process mode (5 mixed commands)" -ForegroundColor Green
+
     Remove-Item -Recurse -Force $work
-    Write-Host "ALL 49 CORRECTNESS, SECURITY, HARDENING, FORMAT & INTEROP TESTS PASSED!" -ForegroundColor Green
+    Write-Host "ALL 54 CORRECTNESS, SECURITY, HARDENING, FORMAT, BATCH & INTEROP TESTS PASSED!" -ForegroundColor Green
 }
 
 # ==============================================================================

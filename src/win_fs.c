@@ -34,6 +34,127 @@ void farc_emit_json_error(const char *fallback) {
     fputs("}\n", stdout);
 }
 
+void farc_hash_list_init(farc_hash_list *hl) {
+    memset(hl, 0, sizeof(*hl));
+    InitializeCriticalSection(&hl->cs);
+    hl->cs_init = true;
+}
+
+void farc_hash_list_add(farc_hash_list *hl, const char *name, const char *path,
+                        uint64_t size, const char sha256[65]) {
+    if (!hl || !hl->cs_init) return;
+    EnterCriticalSection(&hl->cs);
+    if (hl->count == hl->cap) {
+        size_t ncap = hl->cap ? hl->cap * 2 : 32;
+        farc_hash_item *ni = (farc_hash_item *)realloc(hl->items, ncap * sizeof(*ni));
+        if (!ni) { LeaveCriticalSection(&hl->cs); return; }
+        hl->items = ni;
+        hl->cap = ncap;
+    }
+    farc_hash_item *it = &hl->items[hl->count++];
+    it->name = farc_strdup(name ? name : "");
+    it->path = farc_strdup(path ? path : "");
+    it->size = size;
+    memcpy(it->sha256, sha256, 65);
+    LeaveCriticalSection(&hl->cs);
+}
+
+void farc_hash_list_free(farc_hash_list *hl) {
+    if (!hl) return;
+    for (size_t i = 0; i < hl->count; i++) {
+        free(hl->items[i].name);
+        free(hl->items[i].path);
+    }
+    free(hl->items);
+    if (hl->cs_init) DeleteCriticalSection(&hl->cs);
+    memset(hl, 0, sizeof(*hl));
+}
+
+void farc_emit_grep_context_json(FILE *f, const uint8_t *buf, size_t len,
+                                 size_t line_start_off, size_t line_end_off, int ctx_n) {
+    if (ctx_n <= 0) return;
+    if (ctx_n > 32) ctx_n = 32;
+    size_t b_starts[32], b_lens[32];
+    int nb = 0;
+    size_t p = line_start_off;
+    while (nb < ctx_n && p > 0) {
+        size_t end = p - 1; /* points at '\n' ending previous line */
+        size_t s = end;
+        while (s > 0 && buf[s - 1] != '\n') s--;
+        size_t l = end - s;
+        if (l > 0 && buf[s + l - 1] == '\r') l--;
+        b_starts[nb] = s;
+        b_lens[nb] = FARC_MIN(l, (size_t)400);
+        nb++;
+        p = s;
+    }
+    fputs(",\"before\":[", f);
+    for (int i = nb - 1; i >= 0; i--) {
+        if (i < nb - 1) fputc(',', f);
+        farc_json_print_str_n(f, (const char *)(buf + b_starts[i]), b_lens[i]);
+    }
+    fputs("],\"after\":[", f);
+    size_t a_pos = (line_end_off < len && buf[line_end_off] == '\n') ? (line_end_off + 1) : len;
+    int na = 0;
+    while (na < ctx_n && a_pos < len) {
+        const uint8_t *nl = (const uint8_t *)memchr(buf + a_pos, '\n', len - a_pos);
+        size_t a_end = nl ? (size_t)(nl - buf) : len;
+        size_t l = a_end - a_pos;
+        if (l > 0 && buf[a_pos + l - 1] == '\r') l--;
+        if (na > 0) fputc(',', f);
+        farc_json_print_str_n(f, (const char *)(buf + a_pos), FARC_MIN(l, (size_t)400));
+        na++;
+        a_pos = nl ? (a_end + 1) : len;
+    }
+    fputc(']', f);
+}
+
+void farc_emit_grep_context_text(FILE *f, const char *file_prefix, const uint8_t *buf, size_t len,
+                                 size_t line_start_off, size_t line_end_off,
+                                 uint64_t line_no, int ctx_n, bool after_mode) {
+    if (ctx_n <= 0) return;
+    if (ctx_n > 32) ctx_n = 32;
+    if (!after_mode) {
+        size_t b_starts[32], b_lens[32];
+        int nb = 0;
+        size_t p = line_start_off;
+        while (nb < ctx_n && p > 0) {
+            size_t end = p - 1;
+            size_t s = end;
+            while (s > 0 && buf[s - 1] != '\n') s--;
+            size_t l = end - s;
+            if (l > 0 && buf[s + l - 1] == '\r') l--;
+            b_starts[nb] = s;
+            b_lens[nb] = FARC_MIN(l, (size_t)400);
+            nb++;
+            p = s;
+        }
+        for (int i = nb - 1; i >= 0; i--) {
+            uint64_t ln = line_no - (uint64_t)(i + 1);
+            if (file_prefix) fprintf(f, "%s-%llu-", file_prefix, (unsigned long long)ln);
+            else fprintf(f, "%llu-", (unsigned long long)ln);
+            fwrite(buf + b_starts[i], 1, b_lens[i], f);
+            fputc('\n', f);
+        }
+    } else {
+        size_t a_pos = (line_end_off < len && buf[line_end_off] == '\n') ? (line_end_off + 1) : len;
+        int na = 0;
+        while (na < ctx_n && a_pos < len) {
+            const uint8_t *nl = (const uint8_t *)memchr(buf + a_pos, '\n', len - a_pos);
+            size_t a_end = nl ? (size_t)(nl - buf) : len;
+            size_t l = a_end - a_pos;
+            if (l > 0 && buf[a_pos + l - 1] == '\r') l--;
+            na++;
+            uint64_t ln = line_no + (uint64_t)na;
+            if (file_prefix) fprintf(f, "%s-%llu-", file_prefix, (unsigned long long)ln);
+            else fprintf(f, "%llu-", (unsigned long long)ln);
+            fwrite(buf + a_pos, 1, FARC_MIN(l, (size_t)400), f);
+            fputc('\n', f);
+            a_pos = nl ? (a_end + 1) : len;
+        }
+    }
+}
+
 /* ---------------- Timer & CPU ---------------- */
 
 double farc_now_sec(void) {
