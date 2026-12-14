@@ -499,8 +499,240 @@ if (!$SkipTests) {
     }
     Write-Host "  [PASS] Malformed PAX record-length overflow & short-record underflow handled safely" -ForegroundColor Green
 
+    # 18. Windows NTFS Hardening, Complex .gitignore, Case Collisions & Multithread Stress
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+
+    # 18a. Cyclic NTFS directory junction skipped safely during pack
+    $cycDir = "$work\cyc_src"
+    New-Item -ItemType Directory -Force -Path "$cycDir\real" | Out-Null
+    [IO.File]::WriteAllText("$cycDir\real\ok.txt", "safe_payload")
+    $cycJunc = "$cycDir\loop_back"
+    cmd /c mklink /J "$cycJunc" "$cycDir" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "mklink /J failed for cyclic junction test" }
+    $cycZip = "$work\cyc.zip"
+    & $farc a -q $cycZip $cycDir
+    $ec18a = $LASTEXITCODE
+    cmd /c rmdir "$cycJunc" | Out-Null
+    if ($ec18a -ne 0) { throw "Cyclic junction pack failed with exit=$ec18a" }
+    $cycList = (& $farc l --json $cycZip) | ConvertFrom-Json
+    if (($cycList.entries | ForEach-Object { $_.name }) -match 'loop_back') {
+        throw "Cyclic junction was traversed during pack!"
+    }
+    Write-Host "  [PASS] Cyclic NTFS junction skipped safely during pack (no infinite loop)" -ForegroundColor Green
+
+    # 18b. NTFS directory junction escape blocked during extract (ZIP and TAR.ZST)
+    $outZipEsc = "$work\esc_outside_zip"; $extZipEsc = "$work\esc_ext_zip"
+    New-Item -ItemType Directory -Force -Path $outZipEsc, $extZipEsc | Out-Null
+    $juncZip = "$extZipEsc\linkdir"
+    cmd /c mklink /J "$juncZip" "$outZipEsc" | Out-Null
+    $escZip = "$work\esc_junc.zip"
+    $zf = [IO.Compression.ZipFile]::Open($escZip, [IO.Compression.ZipArchiveMode]::Create)
+    $ze = $zf.CreateEntry("linkdir/pwned.txt")
+    $sw = New-Object IO.StreamWriter($ze.Open()); $sw.Write("ESCAPED"); $sw.Close(); $zf.Dispose()
+    $ErrorActionPreference = 'Continue'
+    & $farc x $escZip -o $extZipEsc 2>&1 | Out-Null; $ec18bZip = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    cmd /c rmdir "$juncZip" | Out-Null
+    if ($ec18bZip -ne 1 -or (Test-Path "$outZipEsc\pwned.txt")) {
+        throw "ZIP NTFS junction escape was not blocked! exit=$ec18bZip"
+    }
+
+    $outTarEsc = "$work\esc_outside_tar"; $extTarEsc = "$work\esc_ext_tar"; $srcTarEsc = "$work\esc_src_tar"
+    New-Item -ItemType Directory -Force -Path $outTarEsc, $extTarEsc, "$srcTarEsc\linkdir" | Out-Null
+    [IO.File]::WriteAllText("$srcTarEsc\linkdir\pwned.txt", "ESCAPED_TAR")
+    $escTz = "$work\esc_junc.tar.zst"
+    Push-Location $srcTarEsc
+    & $farc a -q $escTz .
+    Pop-Location
+    $juncTar = "$extTarEsc\linkdir"
+    cmd /c mklink /J "$juncTar" "$outTarEsc" | Out-Null
+    $ErrorActionPreference = 'Continue'
+    & $farc x $escTz -o $extTarEsc 2>&1 | Out-Null; $ec18bTar = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    cmd /c rmdir "$juncTar" | Out-Null
+    if ($ec18bTar -ne 1 -or (Test-Path "$outTarEsc\pwned.txt")) {
+        throw "TAR.ZST NTFS junction escape was not blocked! exit=$ec18bTar"
+    }
+    Write-Host "  [PASS] NTFS directory junction escape blocked on both ZIP and TAR.ZST extract" -ForegroundColor Green
+
+    # 18c. Complex & nested .gitignore (!negation, root slash-path, nested sub/.gitignore)
+    $giRepo = "$work\gi_complex"
+    New-Item -ItemType Directory -Force -Path "$giRepo\sub\local" | Out-Null
+    [IO.File]::WriteAllText("$giRepo\.gitignore", "*.log`n!keep.log`nsub/secret.txt`n")
+    [IO.File]::WriteAllText("$giRepo\sub\.gitignore", "local/drop.txt`n")
+    [IO.File]::WriteAllText("$giRepo\drop.log", "drop")
+    [IO.File]::WriteAllText("$giRepo\keep.log", "keep")
+    [IO.File]::WriteAllText("$giRepo\sub\secret.txt", "secret")
+    [IO.File]::WriteAllText("$giRepo\sub\ok.txt", "ok")
+    [IO.File]::WriteAllText("$giRepo\sub\local\drop.txt", "nested_drop")
+    [IO.File]::WriteAllText("$giRepo\sub\local\keep.txt", "nested_keep")
+    $giZip = "$work\gi_complex.zip"
+    & $farc a -q --gitignore $giZip $giRepo
+    $giNames = ((& $farc l --json $giZip) | ConvertFrom-Json).entries | ForEach-Object { $_.name }
+    $giJoined = $giNames -join ','
+    if ($giJoined -match 'drop\.log|secret\.txt|local/drop\.txt') {
+        throw "Complex/nested .gitignore leaked ignored files: $giJoined"
+    }
+    if (!($giJoined -match 'keep\.log') -or !($giJoined -match 'sub/ok\.txt') -or !($giJoined -match 'local/keep\.txt')) {
+        throw "Complex/nested .gitignore over-filtered allowed files: $giJoined"
+    }
+    Write-Host "  [PASS] Complex & nested .gitignore (!negation, slash-paths, nested rules)" -ForegroundColor Green
+
+    # 18d. Long Windows paths (>300 chars via \\?\)
+    $longRoot = "$work\long_src"
+    $seg = "d_" + ("x" * 55)
+    $longRel = "$seg\$seg\$seg\$seg\$seg"
+    $longFullDir = "$longRoot\$longRel"
+    $longFullFile = "$longFullDir\deep_payload.txt"
+    if ($longFullFile.Length -lt 300) { throw "Expected >300 char path, got $($longFullFile.Length)" }
+    [IO.Directory]::CreateDirectory("\\?\$longFullDir") | Out-Null
+    [IO.File]::WriteAllText("\\?\$longFullFile", "LONG_PATH_OK_2026")
+    $longZip = "$work\long_path.zip"
+    & $farc a -q $longZip $longRoot
+    if ($LASTEXITCODE -ne 0) { throw "Long path pack failed" }
+    $longExt = "$work\long_ext"
+    & $farc x -q $longZip -o $longExt
+    if ($LASTEXITCODE -ne 0) { throw "Long path extract failed" }
+    $longGot = [IO.File]::ReadAllText("\\?\$longExt\long_src\$longRel\deep_payload.txt")
+    cmd /c rd /s /q "\\?\$longRoot" | Out-Null
+    cmd /c rd /s /q "\\?\$longExt" | Out-Null
+    if ($longGot -ne "LONG_PATH_OK_2026") { throw "Long path payload mismatch: '$longGot'" }
+    Write-Host "  [PASS] Long Windows paths ($($longFullFile.Length) chars, \\?\) packed & extracted cleanly" -ForegroundColor Green
+
+    # 18e. Locked Windows file (FileShare.None) fails cleanly with exit 1
+    $lockFile = "$work\locked.bin"
+    [IO.File]::WriteAllText($lockFile, "LOCKED_CONTENT")
+    $lockStream = [IO.File]::Open($lockFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $farc a -q "$work\locked.zip" $lockFile 2>&1 | Out-Null; $ec18e = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+    } finally {
+        $lockStream.Dispose()
+    }
+    if ($ec18e -ne 1) { throw "Locked file expected clean exit 1, got $ec18e" }
+    Write-Host "  [PASS] Locked Windows file (FileShare.None) rejected cleanly with exit 1" -ForegroundColor Green
+
+    # 18f. NTFS case-collision parallel extraction (-t 8) on both ZIP and TAR.ZST
+    $ccZip = "$work\case_collide.zip"
+    $zf = [IO.Compression.ZipFile]::Open($ccZip, [IO.Compression.ZipArchiveMode]::Create)
+    for ($ci = 0; $ci -lt 25; $ci++) {
+        foreach ($pair in @(@("sub/item_$ci.txt", "LOWER_$ci"), @("sub/ITEM_$ci.TXT", "UPPER_$ci"))) {
+            $ze = $zf.CreateEntry($pair[0])
+            $sw = New-Object IO.StreamWriter($ze.Open()); $sw.Write($pair[1]); $sw.Close()
+        }
+    }
+    $zf.Dispose()
+    $ccZipOut = "$work\cc_zip_out"
+    & $farc x -q -t 8 $ccZip -o $ccZipOut
+    if ($LASTEXITCODE -ne 0) { throw "ZIP NTFS case-collision extract failed" }
+    for ($ci = 0; $ci -lt 25; $ci++) {
+        if ([IO.File]::ReadAllText("$ccZipOut\sub\item_$ci.txt") -ne "UPPER_$ci") {
+            throw "ZIP case-collision last-writer-wins failed at item_$ci"
+        }
+    }
+
+    $ccRawTar = "$work\case_collide.raw.tar"
+    $msTar = New-Object IO.MemoryStream
+    for ($ci = 0; $ci -lt 25; $ci++) {
+        foreach ($pair in @(@("sub/item_$ci.txt", "LOWER_$ci"), @("sub/ITEM_$ci.TXT", "UPPER_$ci"))) {
+            $hdr = New-Object byte[] 512
+            $nb = [Text.Encoding]::ASCII.GetBytes($pair[0])
+            $pb = [Text.Encoding]::ASCII.GetBytes($pair[1])
+            [Array]::Copy($nb, 0, $hdr, 0, $nb.Length)
+            [Array]::Copy([Text.Encoding]::ASCII.GetBytes("0000644`0"), 0, $hdr, 100, 8)
+            [Array]::Copy([Text.Encoding]::ASCII.GetBytes([Convert]::ToString($pb.Length, 8).PadLeft(11, '0') + "`0"), 0, $hdr, 124, 12)
+            $hdr[156] = [byte][char]'0'
+            [Array]::Copy([Text.Encoding]::ASCII.GetBytes("ustar"), 0, $hdr, 257, 5)
+            for ($k = 148; $k -lt 156; $k++) { $hdr[$k] = 32 }
+            $sum = 0; for ($k = 0; $k -lt 512; $k++) { $sum += $hdr[$k] }
+            [Array]::Copy([Text.Encoding]::ASCII.GetBytes(([Convert]::ToString($sum, 8).PadLeft(6, '0')) + "`0 "), 0, $hdr, 148, 8)
+            $msTar.Write($hdr, 0, 512)
+            $blk = New-Object byte[] 512
+            [Array]::Copy($pb, 0, $blk, 0, $pb.Length)
+            $msTar.Write($blk, 0, 512)
+        }
+    }
+    $msTar.Write((New-Object byte[] 1024), 0, 1024)
+    [IO.File]::WriteAllBytes($ccRawTar, $msTar.ToArray()); $msTar.Dispose()
+    $ccTmpZst = "$work\case_collide.raw.zst"
+    $ccTz = "$work\case_collide.tar.zst"
+    & $farc a -q -t 4 $ccTmpZst $ccRawTar
+    Move-Item -Force $ccTmpZst $ccTz
+    Remove-Item -Force $ccRawTar
+    $ccTzOut = "$work\cc_tz_out"
+    & $farc x -q -t 8 $ccTz -o $ccTzOut
+    if ($LASTEXITCODE -ne 0) { throw "TAR.ZST NTFS case-collision extract failed" }
+    for ($ci = 0; $ci -lt 25; $ci++) {
+        if ([IO.File]::ReadAllText("$ccTzOut\sub\item_$ci.txt") -ne "UPPER_$ci") {
+            throw "TAR.ZST case-collision last-writer-wins failed at item_$ci"
+        }
+    }
+    Write-Host "  [PASS] Parallel NTFS case-collision extract (-t 8, 25 pairs) on ZIP and TAR.ZST" -ForegroundColor Green
+
+    # 18g. Multithreaded stress loop (4 cycles x -t 4 / -t 8 across ZIP + Seekable TAR.ZST + grep)
+    $stSrc = "$work\mt_src"
+    New-Item -ItemType Directory -Force -Path "$stSrc\sub" | Out-Null
+    for ($si = 0; $si -lt 30; $si++) {
+        [IO.File]::WriteAllText("$stSrc\sub\f_$si.txt", ("mt_line_${si}_NEEDLE_OK`n" * 40))
+    }
+    [IO.File]::WriteAllText("$stSrc\big5m.txt", ("BIG_MT_NEEDLE_OK_0123456789abcdef`n" * 150000))
+    foreach ($th in @(4, 8, 4, 8)) {
+        $stZ = "$work\mt_$th.zip"; $stTz = "$work\mt_$th.tar.zst"
+        $stZo = "$work\mt_zo_$th"; $stTzo = "$work\mt_tzo_$th"
+        if (Test-Path $stZo) { Remove-Item -Recurse -Force $stZo }
+        if (Test-Path $stTzo) { Remove-Item -Recurse -Force $stTzo }
+        & $farc a -q -l 1 -t $th $stZ $stSrc
+        if ($LASTEXITCODE -ne 0) { throw "MT stress zip pack failed (-t $th)" }
+        & $farc t -q -t $th $stZ
+        if ($LASTEXITCODE -ne 0) { throw "MT stress zip test failed (-t $th)" }
+        & $farc x -q -t $th $stZ -o $stZo
+        if ($LASTEXITCODE -ne 0) { throw "MT stress zip extract failed (-t $th)" }
+        $gz = (& $farc grep --json --max 15 -t $th $stZ "NEEDLE_OK") | ConvertFrom-Json
+        if (!$gz.ok -or $gz.matches_found -ne 15) { throw "MT stress zip grep failed (-t $th)" }
+
+        & $farc a -q --seekable -l 1 -t $th $stTz $stSrc
+        if ($LASTEXITCODE -ne 0) { throw "MT stress tar.zst pack failed (-t $th)" }
+        & $farc t -q -t $th $stTz
+        if ($LASTEXITCODE -ne 0) { throw "MT stress tar.zst test failed (-t $th)" }
+        & $farc x -q -t $th $stTz -o $stTzo
+        if ($LASTEXITCODE -ne 0) { throw "MT stress tar.zst extract failed (-t $th)" }
+        $gt = (& $farc grep --json --max 15 -t $th $stTz "NEEDLE_OK") | ConvertFrom-Json
+        if (!$gt.ok -or $gt.matches_found -ne 15) { throw "MT stress tar.zst grep failed (-t $th)" }
+    }
+    Assert-TreeEqual $stSrc "$work\mt_zo_8\mt_src"  "MT stress (-t 8) ZIP roundtrip"
+    Assert-TreeEqual $stSrc "$work\mt_tzo_8\mt_src" "MT stress (-t 8) Seekable TAR.ZST roundtrip"
+
+    # 18h. Replay all binary fuzz crash reproducers in fuzz/crashes_regress/
+    $fuzzRegDir = Join-Path $root 'fuzz\crashes_regress'
+    if (Test-Path $fuzzRegDir) {
+        $reproFiles = Get-ChildItem -File $fuzzRegDir | Where-Object { $_.Extension -in '.zip', '.zst', '.tar' }
+        foreach ($rf in $reproFiles) {
+            $targetArc = $rf.FullName
+            $tmpWrapped = $null
+            if ($rf.Extension -eq '.tar') {
+                $tmpRawZst = "$work\repro_$($rf.BaseName).zst"
+                $tmpWrapped = "$work\repro_$($rf.BaseName).tar.zst"
+                & $farc a -q $tmpRawZst $rf.FullName
+                if ($LASTEXITCODE -ne 0) { throw "Failed to wrap tar reproducer '$($rf.Name)'" }
+                Move-Item -Force $tmpRawZst $tmpWrapped
+                $targetArc = $tmpWrapped
+            }
+            foreach ($op in @('l', 't')) {
+                $ErrorActionPreference = 'Continue'
+                & $farc $op $targetArc 2>&1 | Out-Null; $ecR = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
+                if ($ecR -ne 0 -and $ecR -ne 1) {
+                    throw "Fuzz reproducer '$($rf.Name)' ($op) crashed with exit=$ecR"
+                }
+            }
+            if ($tmpWrapped -and (Test-Path $tmpWrapped)) { Remove-Item -Force $tmpWrapped }
+        }
+        Write-Host "  [PASS] Replayed $($reproFiles.Count) binary libFuzzer crash reproducers (l + t, 0 crashes)" -ForegroundColor Green
+    }
+
     Remove-Item -Recurse -Force $work
-    Write-Host "ALL 31 CORRECTNESS, SECURITY, FUZZ-REGRESSION & INTEROP TESTS PASSED!" -ForegroundColor Green
+    Write-Host "ALL 40 CORRECTNESS, SECURITY, HARDENING, FUZZ-REGRESSION & INTEROP TESTS PASSED!" -ForegroundColor Green
 }
 
 # ==============================================================================

@@ -313,12 +313,21 @@ DWORD GetFileAttributesW(LPCWSTR name) {
     char *p8 = wide_to_posix_path(name);
     if (!p8) return INVALID_FILE_ATTRIBUTES;
     struct stat st;
-    int rc = stat(p8, &st);
+    int rc = lstat(p8, &st);
     free(p8);
     if (rc != 0) return INVALID_FILE_ATTRIBUTES;
     DWORD attrs = 0;
     fill_attrs_from_stat(&st, &attrs, NULL, NULL);
+    if (S_ISLNK(st.st_mode)) attrs |= FILE_ATTRIBUTE_REPARSE_POINT;
     return attrs;
+}
+
+BOOL DeleteFileW(LPCWSTR name) {
+    char *p8 = wide_to_posix_path(name);
+    if (!p8) return FALSE;
+    int rc = unlink(p8);
+    free(p8);
+    return rc == 0;
 }
 
 /* ---------------- Find* (opendir shim) ---------------- */

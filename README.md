@@ -129,7 +129,7 @@ Measured on **Intel Core i5-7300HQ** (4 physical cores, AVX2/BMI2, Windows, warm
 
 ## Security, Caveats & Limitations
 
-- **Fuzzing & Security status:** A `libFuzzer` + ASan/UBSan/LeakSanitizer harness suite with a Win32-on-POSIX shim lives in [`fuzz/`](fuzz/README.md) (contributed from Christopher Wellons' (`@skeeto`) initial ~55M-execution campaign across 4 targets: ZIP, TAR/PAX, Seekable Zstd, and 2.46M property/oracle checks on helpers). All 5 findings from that campaign plus a follow-up PAX short-record underflow (`ce89a1c`) are fixed and guarded both in [`fuzz/crashes_regress/`](fuzz/crashes_regress/) and in `test_and_bench.ps1` (**31 / 31** automated Windows SHA-256, interop, security, and fuzz-regression tests: Zip-Slip `../`, NTFS ADS `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, trailing dots/spaces, 1-byte corruption via CRC32/xxHash64, malformed ZIP64/PAX bounds, and a 512 MB per-entry cap on in-memory `cat`/`grep`/`t`). **Still, treat any young C11 archive parser cautiously on untrusted archives until it runs continuous fuzzing.**
+- **Fuzzing & Security status:** A `libFuzzer` + ASan/UBSan/LeakSanitizer harness suite with a Win32-on-POSIX shim lives in [`fuzz/`](fuzz/README.md) (contributed from Christopher Wellons' (`@skeeto`) initial ~55M-execution campaign across 4 targets: ZIP, TAR/PAX, Seekable Zstd, and 2.46M property/oracle checks on helpers). All 5 findings from that campaign plus a follow-up PAX short-record underflow (`ce89a1c`) are fixed and guarded both in [`fuzz/crashes_regress/`](fuzz/crashes_regress/) and in `test_and_bench.ps1` (**40 / 40** automated Windows SHA-256, interop, security, NTFS hardening, and fuzz-regression tests: Zip-Slip `../`, NTFS ADS `:`, Win32 reserved device names `CON`/`PRN`/`AUX`/`NUL`/`COM1..9`/`LPT1..9`, trailing dots/spaces, NTFS directory-junction / reparse-point blocking on extract & cyclic junction skipping on pack, parallel NTFS case-collision extract safety, partial-file cleanup on `>256 MB` errors, `>300`-char `\\?\` long paths, locked files, nested `.gitignore`, 1-byte corruption via CRC32/xxHash64, malformed ZIP64/PAX bounds, and a 512 MB per-entry cap on in-memory `cat`/`grep`/`t`). **Still, treat any young C11 archive parser cautiously on untrusted archives until it runs continuous fuzzing.**
 - **Supported formats:** `.zip` (Deflate / Zstd method 93 / Store), `.tar.zst`, and `.zst`. No `.7z`, `.rar` extraction, `.iso`, encryption, multi-volume archives, or GUI.
 - **Platform:** Windows-only for now (`src/win_fs.c`). Unsigned MinGW binaries may trigger Windows SmartScreen until signed. Porting the OS/threading wrapper to POSIX (`pthreads`, `opendir`, `mmap`) is the planned next step.
 
@@ -141,7 +141,7 @@ Requires MinGW-w64 GCC on `PATH` (e.g., [w64devkit](https://github.com/skeeto/w6
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildLibs
-powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 31 correctness/security/fuzz-regression tests
+powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -SkipBench     # 40 correctness/security/hardening/fuzz-regression tests
 powershell -ExecutionPolicy Bypass -File .\test_and_bench.ps1 -Runs 5        # Full benchmark suite (median of 5 runs)
 ```
 

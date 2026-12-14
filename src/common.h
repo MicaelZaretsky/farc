@@ -104,11 +104,20 @@ bool farc_sanitize_arc_path(const char *in, char *out, size_t out_cap);
 char *farc_join_path(const char *base, const char *rel);
 bool farc_arc_path_match(const char *entry_name, const char *query);
 
-/* Directory creation with cache */
+/* Directory creation with cache & safe reparse-point-free extraction */
 void farc_dir_cache_init(farc_dir_cache *c);
 void farc_dir_cache_free(farc_dir_cache *c);
+bool farc_dir_cache_has(const farc_dir_cache *c, const char *key);
+void farc_dir_cache_add(farc_dir_cache *c, const char *key);
 int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache);
 int farc_ensure_parent_dirs(const char *file_path_utf8, farc_dir_cache *cache);
+int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
+                                  bool is_dir, farc_dir_cache *cache);
+
+/* Atomic load helper (avoids C11/TSan data races on volatile LONG flags) */
+static inline LONG farc_atomic_load_long(volatile LONG *p) {
+    return InterlockedCompareExchange(p, 0, 0);
+}
 
 /* Buffered Win32 writer */
 int farc_bw_init(farc_buf_writer *bw, HANDLE h, size_t buf_size);

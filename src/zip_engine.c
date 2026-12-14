@@ -73,11 +73,11 @@ static DWORD WINAPI small_compress_worker(LPVOID arg) {
     for (;;) {
         size_t idx = 0;
         EnterCriticalSection(&ctx->cs);
-        while (!ctx->abort_flag && ctx->next_assign < ctx->count &&
+        while (!farc_atomic_load_long(&ctx->abort_flag) && ctx->next_assign < ctx->count &&
                (ctx->next_assign - ctx->next_write) >= (size_t)ctx->ring_size) {
             SleepConditionVariableCS(&ctx->cv_free, &ctx->cs, INFINITE);
         }
-        if (ctx->abort_flag || ctx->next_assign >= ctx->count) {
+        if (farc_atomic_load_long(&ctx->abort_flag) || ctx->next_assign >= ctx->count) {
             LeaveCriticalSection(&ctx->cs);
             break;
         }
@@ -231,11 +231,11 @@ static DWORD WINAPI big_deflate_worker(LPVOID arg) {
     for (;;) {
         size_t cidx = 0;
         EnterCriticalSection(&ctx->cs);
-        while (!ctx->abort_flag && ctx->next_assign < ctx->total_chunks &&
+        while (!farc_atomic_load_long(&ctx->abort_flag) && ctx->next_assign < ctx->total_chunks &&
                (ctx->next_assign - ctx->next_write) >= (size_t)ctx->ring_size) {
             SleepConditionVariableCS(&ctx->cv_free, &ctx->cs, INFINITE);
         }
-        if (ctx->abort_flag || ctx->next_assign >= ctx->total_chunks) {
+        if (farc_atomic_load_long(&ctx->abort_flag) || ctx->next_assign >= ctx->total_chunks) {
             LeaveCriticalSection(&ctx->cs);
             break;
         }
@@ -485,10 +485,10 @@ static int write_large_file_entry(farc_buf_writer *bw, const farc_file_entry *fe
                 chunk_ring_slot *slot = &ctx.ring[widx % (size_t)ring_size];
 
                 EnterCriticalSection(&ctx.cs);
-                while (!slot->done && !ctx.abort_flag) {
+                while (!slot->done && !farc_atomic_load_long(&ctx.abort_flag)) {
                     SleepConditionVariableCS(&ctx.cv_ready, &ctx.cs, INFINITE);
                 }
-                bool aborted = (ctx.abort_flag != 0) || slot->error;
+                bool aborted = (farc_atomic_load_long(&ctx.abort_flag) != 0) || slot->error;
                 LeaveCriticalSection(&ctx.cs);
 
                 if (aborted) {
@@ -634,10 +634,10 @@ int farc_zip_create(const char *archive_path, const farc_file_list *files, const
                 small_ring_slot *slot = &ctx.ring[widx % (size_t)ring_size];
 
                 EnterCriticalSection(&ctx.cs);
-                while (!slot->done && !ctx.abort_flag) {
+                while (!slot->done && !farc_atomic_load_long(&ctx.abort_flag)) {
                     SleepConditionVariableCS(&ctx.cv_ready, &ctx.cs, INFINITE);
                 }
-                bool aborted = (ctx.abort_flag != 0) || slot->error;
+                bool aborted = (farc_atomic_load_long(&ctx.abort_flag) != 0) || slot->error;
                 LeaveCriticalSection(&ctx.cs);
 
                 if (aborted) {
@@ -1220,7 +1220,7 @@ static DWORD WINAPI zip_grep_worker(LPVOID arg) {
     }
 
     for (;;) {
-        if (ctx->truncated) break;
+        if (farc_atomic_load_long(&ctx->truncated)) break;
         LONG64 pos = InterlockedIncrement64(&ctx->next_idx) - 1;
         if (pos >= (LONG64)ctx->n_files) break;
 
@@ -1241,7 +1241,7 @@ static DWORD WINAPI zip_grep_worker(LPVOID arg) {
             if (farc_memmem_ci(buf, len, ctx->needle, ctx->needle_len, ctx->ignore_case)) {
                 uint64_t line_no = 1;
                 size_t cur = 0;
-                while (cur < len && !ctx->truncated) {
+                while (cur < len && !farc_atomic_load_long(&ctx->truncated)) {
                     const uint8_t *nl = (const uint8_t *)memchr(buf + cur, '\n', len - cur);
                     size_t line_end = nl ? (size_t)(nl - buf) : len;
                     size_t text_len = line_end - cur;
@@ -1251,7 +1251,7 @@ static DWORD WINAPI zip_grep_worker(LPVOID arg) {
                                        ctx->ignore_case)) {
                         EnterCriticalSection(&ctx->out_cs);
                         if (ctx->max_matches > 0 && (size_t)ctx->match_count >= ctx->max_matches) {
-                            ctx->truncated = 1;
+                            InterlockedExchange(&ctx->truncated, 1);
                         } else {
                             LONG64 prev = ctx->match_count++;
                             size_t cap_len = FARC_MIN(text_len, (size_t)400);
@@ -1342,7 +1342,7 @@ int farc_zip_grep(const char *archive_path, const char *pattern, const farc_opts
         double dt_ms = (farc_now_sec() - t0) * 1000.0;
         fprintf(stdout, "],\"matches_found\":%lld,\"files_scanned\":%lld,\"truncated\":%s,\"elapsed_ms\":%.2f}\n",
                 (long long)ctx.match_count, (long long)ctx.files_scanned,
-                ctx.truncated ? "true" : "false", dt_ms);
+                farc_atomic_load_long(&ctx.truncated) ? "true" : "false", dt_ms);
     }
 
     DeleteCriticalSection(&ctx.out_cs);
@@ -1440,13 +1440,13 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
     /* ZSTD streaming path for huge (>256 MB) files */
     if (e->method == FARC_ZIP_ZSTD && e->uncomp_size > (256ULL * 1024ULL * 1024ULL)) {
         HANDLE hf = INVALID_HANDLE_VALUE;
+        wchar_t *wp_out = NULL;
         if (!test_only) {
-            wchar_t *wp = farc_utf8_to_wide_path(e->out_path);
-            if (!wp) return -1;
-            hf = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+            wp_out = farc_utf8_to_wide_path(e->out_path);
+            if (!wp_out) return -1;
+            hf = CreateFileW(wp_out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-            free(wp);
-            if (hf == INVALID_HANDLE_VALUE) return -1;
+            if (hf == INVALID_HANDLE_VALUE) { free(wp_out); return -1; }
         }
         ZSTD_DCtx_reset(zd, ZSTD_reset_session_only);
         ZSTD_inBuffer zin = { src, (size_t)e->comp_size, 0 };
@@ -1463,11 +1463,14 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
                 if (!test_only && !farc_write_all(hf, scratch, zout.pos)) { rc = -1; break; }
             }
         }
+        bool bad = (rc != 0 || total_out != e->uncomp_size || crc != e->crc32);
         if (hf != INVALID_HANDLE_VALUE) {
-            if (rc == 0) farc_set_file_mtime_ft(hf, farc_dos_to_filetime(e->dos_time));
+            if (!bad) farc_set_file_mtime_ft(hf, farc_dos_to_filetime(e->dos_time));
             CloseHandle(hf);
+            if (bad && wp_out) DeleteFileW(wp_out);
         }
-        if (rc != 0 || total_out != e->uncomp_size || crc != e->crc32) {
+        free(wp_out);
+        if (bad) {
             fprintf(stderr, "farc: Zstd stream integrity error for '%s'\n", e->name_utf8);
             return -1;
         }
@@ -1496,26 +1499,26 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
     bool used_fmap = false;
     HANDLE hf = INVALID_HANDLE_VALUE;
     HANDLE hmap = NULL;
+    wchar_t *fmap_wp = NULL;
 
     if (e->uncomp_size <= scratch_cap) {
         dst = scratch;
     } else if (!test_only && e->uncomp_size > (256ULL * 1024ULL * 1024ULL)) {
-        wchar_t *wp = farc_utf8_to_wide_path(e->out_path);
-        if (!wp) return -1;
-        hf = CreateFileW(wp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+        fmap_wp = farc_utf8_to_wide_path(e->out_path);
+        if (!fmap_wp) return -1;
+        hf = CreateFileW(fmap_wp, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, NULL);
-        free(wp);
-        if (hf == INVALID_HANDLE_VALUE) return -1;
+        if (hf == INVALID_HANDLE_VALUE) { free(fmap_wp); return -1; }
         LARGE_INTEGER li;
         li.QuadPart = (LONGLONG)e->uncomp_size;
         if (!SetFilePointerEx(hf, li, NULL, FILE_BEGIN) || !SetEndOfFile(hf)) {
-            CloseHandle(hf);
+            CloseHandle(hf); DeleteFileW(fmap_wp); free(fmap_wp);
             return -1;
         }
         hmap = CreateFileMappingW(hf, NULL, PAGE_READWRITE, 0, 0, NULL);
-        if (!hmap) { CloseHandle(hf); return -1; }
+        if (!hmap) { CloseHandle(hf); DeleteFileW(fmap_wp); free(fmap_wp); return -1; }
         dst = (uint8_t *)MapViewOfFile(hmap, FILE_MAP_WRITE, 0, 0, 0);
-        if (!dst) { CloseHandle(hmap); CloseHandle(hf); return -1; }
+        if (!dst) { CloseHandle(hmap); CloseHandle(hf); DeleteFileW(fmap_wp); free(fmap_wp); return -1; }
         used_fmap = true;
     } else {
         dst = (uint8_t *)VirtualAlloc(NULL, (SIZE_T)e->uncomp_size,
@@ -1557,6 +1560,8 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         CloseHandle(hmap);
         if (rc == 0) farc_set_file_mtime_ft(hf, farc_dos_to_filetime(e->dos_time));
         CloseHandle(hf);
+        if (rc != 0 && fmap_wp) DeleteFileW(fmap_wp);
+        free(fmap_wp);
     } else {
         if (rc == 0 && !test_only) {
             wchar_t *wp = farc_utf8_to_wide_path(e->out_path);
@@ -1564,7 +1569,6 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
             else {
                 hf = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-                free(wp);
                 if (hf == INVALID_HANDLE_VALUE) {
                     fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
                             e->out_path, (unsigned long)GetLastError());
@@ -1573,7 +1577,9 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
                     if (!farc_write_all(hf, dst, (size_t)e->uncomp_size)) rc = -1;
                     else farc_set_file_mtime_ft(hf, farc_dos_to_filetime(e->dos_time));
                     CloseHandle(hf);
+                    if (rc != 0) DeleteFileW(wp);
                 }
+                free(wp);
             }
         }
         if (used_valloc) VirtualFree(dst, 0, MEM_RELEASE);
@@ -1596,7 +1602,7 @@ static DWORD WINAPI zip_extract_worker(LPVOID arg) {
 
     for (;;) {
         LONG64 pos = InterlockedIncrement64(&ctx->next_idx) - 1;
-        if (pos >= (LONG64)ctx->n_files || ctx->errors > 0) break;
+        if (pos >= (LONG64)ctx->n_files || farc_atomic_load_long(&ctx->errors) > 0) break;
         const zip_parsed_entry *e = &ctx->zr->entries[ctx->order[pos]];
         if (extract_one_entry(ctx->zr, e, ctx->test_only, ld, zd,
                               scratch, SCRATCH_BUF_SIZE) != 0) {
@@ -1646,7 +1652,7 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
     int rc = 0;
     char safe_rel[4096];
 
-    /* Pass 1: sanitize paths and pre-create all directories on main thread */
+    /* Pass 1: sanitize paths and pre-create all directories safely (reject junctions/reparse points) */
     for (size_t i = 0; i < zr.count; i++) {
         zip_parsed_entry *e = &zr.entries[i];
         if (!farc_sanitize_arc_path(e->name_utf8, safe_rel, sizeof(safe_rel))) {
@@ -1659,19 +1665,39 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
             continue;
         }
         if (!test_only) {
+            if (farc_ensure_safe_extract_path(out_dir, safe_rel, e->is_dir, &dcache) != 0) {
+                rc = -1;
+                break;
+            }
             e->out_path = farc_join_path(out_dir, safe_rel);
             if (!e->out_path) { rc = -1; break; }
-            if (e->is_dir) {
-                if (farc_mkdir_p_cached(e->out_path, &dcache) != 0) { rc = -1; break; }
-            } else {
-                if (farc_ensure_parent_dirs(e->out_path, &dcache) != 0) { rc = -1; break; }
-            }
         }
         if (!e->is_dir) {
             file_order[n_files++] = i;
         }
     }
     farc_dir_cache_free(&dcache);
+
+    /* Deduplicate case-colliding output paths on NTFS (last entry wins) to prevent
+     * parallel CreateFileW ERROR_SHARING_VIOLATION races across worker threads. */
+    if (rc == 0 && !test_only && n_files > 1) {
+        farc_dir_cache seen_out;
+        farc_dir_cache_init(&seen_out);
+        size_t write_pos = n_files;
+        for (size_t k = n_files; k-- > 0; ) {
+            const char *op = zr.entries[file_order[k]].out_path;
+            if (!farc_dir_cache_has(&seen_out, op)) {
+                farc_dir_cache_add(&seen_out, op);
+                file_order[--write_pos] = file_order[k];
+            }
+        }
+        if (write_pos > 0) {
+            size_t new_n = n_files - write_pos;
+            memmove(file_order, file_order + write_pos, new_n * sizeof(size_t));
+            n_files = new_n;
+        }
+        farc_dir_cache_free(&seen_out);
+    }
 
     /* Pass 2: Extract / verify files in parallel */
     if (rc == 0 && n_files > 0) {
@@ -1703,7 +1729,7 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
                 free(workers);
             }
         }
-        if (ctx.errors > 0) rc = -1;
+        if (farc_atomic_load_long(&ctx.errors) > 0) rc = -1;
     }
 
     free(file_order);

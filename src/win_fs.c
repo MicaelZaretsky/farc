@@ -171,6 +171,8 @@ bool farc_glob_match(const char *pat, const char *str) {
 
 typedef struct {
     char *pattern;
+    char *base_prefix;
+    size_t base_len;
     bool dir_only;
     bool negated;
     bool has_slash;
@@ -183,11 +185,14 @@ typedef struct {
 } gitignore_set;
 
 static void gi_free_from(gitignore_set *gs, size_t mark) {
-    for (size_t i = mark; i < gs->count; i++) free(gs->rules[i].pattern);
+    for (size_t i = mark; i < gs->count; i++) {
+        free(gs->rules[i].pattern);
+        free(gs->rules[i].base_prefix);
+    }
     gs->count = mark;
 }
 
-static void gi_add_rule(gitignore_set *gs, const char *line, size_t len) {
+static void gi_add_rule(gitignore_set *gs, const char *line, size_t len, const char *base_prefix) {
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
                        line[len - 1] == ' '  || line[len - 1] == '\t')) {
         len--;
@@ -215,12 +220,21 @@ static void gi_add_rule(gitignore_set *gs, const char *line, size_t len) {
     }
     gitignore_rule *r = &gs->rules[gs->count++];
     r->pattern = farc_strndup(line, len);
+    if (base_prefix && base_prefix[0]) {
+        size_t bl = strlen(base_prefix);
+        while (bl > 0 && base_prefix[bl - 1] == '/') bl--;
+        r->base_prefix = bl > 0 ? farc_strndup(base_prefix, bl) : NULL;
+        r->base_len = r->base_prefix ? bl : 0;
+    } else {
+        r->base_prefix = NULL;
+        r->base_len = 0;
+    }
     r->dir_only = dir_only;
     r->negated = neg;
     r->has_slash = (memchr(line, '/', len) != NULL);
 }
 
-static void gi_load_file(gitignore_set *gs, const char *disk_dir_u8) {
+static void gi_load_file(gitignore_set *gs, const char *disk_dir_u8, const char *arc_prefix) {
     size_t dlen = strlen(disk_dir_u8);
     char *gpath = (char *)malloc(dlen + 16);
     if (!gpath) return;
@@ -245,7 +259,7 @@ static void gi_load_file(gitignore_set *gs, const char *disk_dir_u8) {
                 while (*p) {
                     const char *nl = strchr(p, '\n');
                     size_t llen = nl ? (size_t)(nl - p) : strlen(p);
-                    gi_add_rule(gs, p, llen);
+                    gi_add_rule(gs, p, llen, arc_prefix);
                     p = nl ? nl + 1 : p + llen;
                 }
             }
@@ -282,9 +296,20 @@ static bool gi_should_ignore(const gitignore_set *gs, const char *name,
         const gitignore_rule *r = &gs->rules[i];
         if (!r->pattern) continue;
         if (r->dir_only && !is_dir) continue;
+
+        /* Compute path relative to the directory that owned this .gitignore */
+        const char *sub_rel = rel_path;
+        if (r->base_prefix && r->base_len > 0) {
+            if (_strnicmp(rel_path, r->base_prefix, r->base_len) != 0 ||
+                rel_path[r->base_len] != '/') {
+                continue;
+            }
+            sub_rel = rel_path + r->base_len + 1;
+        }
+
         bool matched = false;
         if (r->has_slash) {
-            matched = farc_glob_match(r->pattern, rel_path);
+            matched = farc_glob_match(r->pattern, sub_rel);
         } else {
             matched = farc_glob_match(r->pattern, name);
         }
@@ -335,7 +360,7 @@ static int scan_dir_recursive(const wchar_t *disk_dir_w, const char *disk_dir_u8
                               const char *arc_prefix, farc_file_list *out,
                               gitignore_set *gi) {
     size_t gi_mark = gi ? gi->count : 0;
-    if (gi) gi_load_file(gi, disk_dir_u8);
+    if (gi) gi_load_file(gi, disk_dir_u8, arc_prefix);
 
     size_t dlen = wcslen(disk_dir_w);
     wchar_t *pattern = (wchar_t *)malloc((dlen + 4) * sizeof(wchar_t));
@@ -654,7 +679,7 @@ void farc_dir_cache_free(farc_dir_cache *c) {
     c->cap = c->count = 0;
 }
 
-static bool dir_cache_has(const farc_dir_cache *c, const char *key) {
+bool farc_dir_cache_has(const farc_dir_cache *c, const char *key) {
     if (!c || !c->keys || c->cap == 0) return false;
     size_t mask = c->cap - 1;
     size_t idx = (size_t)fnv1a_str(key) & mask;
@@ -665,7 +690,7 @@ static bool dir_cache_has(const farc_dir_cache *c, const char *key) {
     return false;
 }
 
-static void dir_cache_add(farc_dir_cache *c, const char *key) {
+void farc_dir_cache_add(farc_dir_cache *c, const char *key) {
     if (!c || !c->keys) return;
     if ((c->count + 1) * 2 >= c->cap) {
         size_t ncap = c->cap * 2;
@@ -695,7 +720,7 @@ static void dir_cache_add(farc_dir_cache *c, const char *key) {
 
 int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache) {
     if (!dir_utf8 || !dir_utf8[0] || strcmp(dir_utf8, ".") == 0) return 0;
-    if (cache && dir_cache_has(cache, dir_utf8)) return 0;
+    if (cache && farc_dir_cache_has(cache, dir_utf8)) return 0;
 
     char *tmp = farc_strdup(dir_utf8);
     if (!tmp) return -1;
@@ -707,7 +732,7 @@ int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache) {
         if (len == 3 && tmp[1] == ':') break;
         tmp[--len] = '\0';
     }
-    if (cache && dir_cache_has(cache, tmp)) {
+    if (cache && farc_dir_cache_has(cache, tmp)) {
         free(tmp);
         return 0;
     }
@@ -716,7 +741,7 @@ int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache) {
     if (wfull) {
         if (CreateDirectoryW(wfull, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
             free(wfull);
-            if (cache) dir_cache_add(cache, tmp);
+            if (cache) farc_dir_cache_add(cache, tmp);
             free(tmp);
             return 0;
         }
@@ -730,7 +755,7 @@ int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache) {
             if (i == 0) continue;
             char saved = tmp[i];
             tmp[i] = '\0';
-            if (!cache || !dir_cache_has(cache, tmp)) {
+            if (!cache || !farc_dir_cache_has(cache, tmp)) {
                 wchar_t *w = farc_utf8_to_wide_path(tmp);
                 if (!w) { free(tmp); return -1; }
                 BOOL ok = CreateDirectoryW(w, NULL);
@@ -740,12 +765,78 @@ int farc_mkdir_p_cached(const char *dir_utf8, farc_dir_cache *cache) {
                     free(tmp);
                     return -1;
                 }
-                if (cache) dir_cache_add(cache, tmp);
+                if (cache) farc_dir_cache_add(cache, tmp);
             }
             tmp[i] = saved;
         }
     }
     free(tmp);
+    return 0;
+}
+
+int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
+                                  bool is_dir, farc_dir_cache *cache) {
+    if (!safe_rel || !safe_rel[0]) return -1;
+    if (out_root && out_root[0] && strcmp(out_root, ".") != 0) {
+        if (farc_mkdir_p_cached(out_root, cache) != 0) return -1;
+    }
+
+    char *full = farc_join_path(out_root, safe_rel);
+    if (!full) return -1;
+
+    /* Compute starting offset strictly below out_root so junctions inside
+     * out_root (e.g. malicious pre-planted directory junction or file symlink)
+     * are rejected without breaking user-chosen roots like junctioned %TEMP%. */
+    size_t full_len = strlen(full);
+    size_t rel_len = strlen(safe_rel);
+    size_t rel_start = (full_len > rel_len) ? (full_len - rel_len) : 0;
+
+    for (size_t i = rel_start; i <= full_len; i++) {
+        bool at_end = (i == full_len);
+        if (!at_end && full[i] != '\\') continue;
+        if (at_end && !is_dir) break;
+
+        char saved = full[i];
+        full[i] = '\0';
+        if (!cache || !farc_dir_cache_has(cache, full)) {
+            wchar_t *w = farc_utf8_to_wide_path(full);
+            if (!w) { free(full); return -1; }
+            BOOL ok = CreateDirectoryW(w, NULL);
+            if (!ok) {
+                DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS) {
+                    free(w); free(full);
+                    return -1;
+                }
+                DWORD attrs = GetFileAttributesW(w);
+                if (attrs == INVALID_FILE_ATTRIBUTES ||
+                    !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+                    (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    fprintf(stderr, "farc: refusing to extract through reparse point/non-dir '%s'\n", full);
+                    free(w); free(full);
+                    return -1;
+                }
+            }
+            free(w);
+            if (cache) farc_dir_cache_add(cache, full);
+        }
+        full[i] = saved;
+    }
+
+    if (!is_dir) {
+        wchar_t *wf = farc_utf8_to_wide_path(full);
+        if (!wf) { free(full); return -1; }
+        DWORD attrs = GetFileAttributesW(wf);
+        free(wf);
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+            fprintf(stderr, "farc: refusing to overwrite reparse point/directory '%s'\n", full);
+            free(full);
+            return -1;
+        }
+    }
+
+    free(full);
     return 0;
 }
 

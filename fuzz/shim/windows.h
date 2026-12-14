@@ -196,6 +196,11 @@ BOOL SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWOR
 static inline LONG  InterlockedIncrement(volatile LONG *p)  { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
 static inline LONG  InterlockedDecrement(volatile LONG *p)  { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
 static inline LONG  InterlockedExchange(volatile LONG *t, LONG v) { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); }
+static inline LONG  InterlockedCompareExchange(volatile LONG *t, LONG exch, LONG comp) {
+    LONG expected = comp;
+    __atomic_compare_exchange_n(t, &expected, exch, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
 static inline LONG64 InterlockedIncrement64(volatile LONG64 *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
 static inline LONG64 InterlockedExchange64(volatile LONG64 *t, LONG64 v) { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); }
 
@@ -224,6 +229,7 @@ BOOL   VirtualFree(LPVOID addr, SIZE_T size, DWORD type);
 
 BOOL   SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a, const FILETIME *w);
 BOOL   CreateDirectoryW(LPCWSTR name, LPVOID sa);
+BOOL   DeleteFileW(LPCWSTR name);
 DWORD  GetLastError(void);
 
 BOOL   GetFileAttributesExW(LPCWSTR name, DWORD level, LPVOID info);

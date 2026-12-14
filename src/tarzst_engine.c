@@ -130,10 +130,10 @@ static DWORD WINAPI seek_enc_worker(LPVOID arg) {
     for (;;) {
         size_t idx = 0;
         EnterCriticalSection(&ctx->cs);
-        while (!ctx->stop && !ctx->abort_flag && ctx->next_worker == ctx->tail) {
+        while (!ctx->stop && !farc_atomic_load_long(&ctx->abort_flag) && ctx->next_worker == ctx->tail) {
             SleepConditionVariableCS(&ctx->cv_work, &ctx->cs, INFINITE);
         }
-        if (ctx->abort_flag || (ctx->stop && ctx->next_worker == ctx->tail)) {
+        if (farc_atomic_load_long(&ctx->abort_flag) || (ctx->stop && ctx->next_worker == ctx->tail)) {
             LeaveCriticalSection(&ctx->cs);
             break;
         }
@@ -207,10 +207,10 @@ static int seek_enc_drain(seek_enc_ctx *ctx, farc_buf_writer *bw, bool drain_all
             LeaveCriticalSection(&ctx->cs);
             break;
         }
-        while (s->state != 2 && !ctx->abort_flag) {
+        while (s->state != 2 && !farc_atomic_load_long(&ctx->abort_flag)) {
             SleepConditionVariableCS(&ctx->cv_done, &ctx->cs, INFINITE);
         }
-        bool err = s->error || (ctx->abort_flag != 0);
+        bool err = s->error || (farc_atomic_load_long(&ctx->abort_flag) != 0);
         LeaveCriticalSection(&ctx->cs);
 
         if (err) { rc = -1; break; }
@@ -456,12 +456,12 @@ typedef struct {
 static DWORD WINAPI async_big_reader_proc(LPVOID arg) {
     async_big_reader *ar = (async_big_reader *)arg;
     uint64_t rem = ar->total_len;
-    while (rem > 0 && !ar->abort_flag) {
+    while (rem > 0 && !farc_atomic_load_long(&ar->abort_flag)) {
         EnterCriticalSection(&ar->cs);
-        while (!ar->abort_flag && (ar->tail - ar->head) >= ASYNC_RING_SLOTS) {
+        while (!farc_atomic_load_long(&ar->abort_flag) && (ar->tail - ar->head) >= ASYNC_RING_SLOTS) {
             SleepConditionVariableCS(&ar->cv_free, &ar->cs, INFINITE);
         }
-        if (ar->abort_flag) { LeaveCriticalSection(&ar->cs); break; }
+        if (farc_atomic_load_long(&ar->abort_flag)) { LeaveCriticalSection(&ar->cs); break; }
         size_t idx = ar->tail % ASYNC_RING_SLOTS;
         uint8_t *dst = ar->buf[idx];
         LeaveCriticalSection(&ar->cs);
@@ -646,11 +646,11 @@ static DWORD WINAPI seek_dec_worker(LPVOID arg) {
     for (;;) {
         uint32_t fidx = 0;
         EnterCriticalSection(&ctx->cs);
-        while (!ctx->abort_flag && ctx->next_assign < ctx->table.num_frames &&
+        while (!farc_atomic_load_long(&ctx->abort_flag) && ctx->next_assign < ctx->table.num_frames &&
                (ctx->next_assign - ctx->next_consume) >= (uint32_t)ctx->ring_size) {
             SleepConditionVariableCS(&ctx->cv_free, &ctx->cs, INFINITE);
         }
-        if (ctx->abort_flag || ctx->next_assign >= ctx->table.num_frames) {
+        if (farc_atomic_load_long(&ctx->abort_flag) || ctx->next_assign >= ctx->table.num_frames) {
             LeaveCriticalSection(&ctx->cs);
             break;
         }
@@ -861,8 +861,10 @@ typedef struct {
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv_not_empty;
     CONDITION_VARIABLE cv_not_full;
+    CONDITION_VARIABLE cv_drained;
     size_t head;
     size_t tail;
+    size_t in_flight;
     bool stop;
     volatile LONG errors;
 } small_write_pool;
@@ -893,30 +895,41 @@ static DWORD WINAPI small_write_worker(LPVOID arg) {
             p->jobs[idx].cap = 0;
         }
         p->head++;
+        p->in_flight++;
         WakeConditionVariable(&p->cv_not_full);
         LeaveCriticalSection(&p->cs);
 
-        if (p->errors == 0 && path) {
+        if (farc_atomic_load_long(&p->errors) == 0 && path) {
             wchar_t *wp = farc_utf8_to_wide_path(path);
             HANDLE hf = wp ? CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL)
                            : INVALID_HANDLE_VALUE;
-            free(wp);
             if (hf == INVALID_HANDLE_VALUE) {
                 fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
                         path, (unsigned long)GetLastError());
                 InterlockedIncrement(&p->errors);
             } else {
+                bool write_ok = true;
                 if (len > 0 && !farc_write_all(hf, data, len)) {
+                    write_ok = false;
                     InterlockedIncrement(&p->errors);
                 } else if (mtime > 0) {
                     farc_set_file_mtime_ft(hf, farc_unix_to_filetime(mtime));
                 }
                 CloseHandle(hf);
+                if (!write_ok && wp) DeleteFileW(wp);
             }
+            free(wp);
         }
         free(path);
         free(data);
+
+        EnterCriticalSection(&p->cs);
+        p->in_flight--;
+        if (p->head == p->tail && p->in_flight == 0) {
+            WakeAllConditionVariable(&p->cv_drained);
+        }
+        LeaveCriticalSection(&p->cs);
     }
     return 0;
 }
@@ -930,19 +943,30 @@ static int small_pool_init(small_write_pool *p, int n_workers) {
     InitializeCriticalSection(&p->cs);
     InitializeConditionVariable(&p->cv_not_empty);
     InitializeConditionVariable(&p->cv_not_full);
+    InitializeConditionVariable(&p->cv_drained);
     for (int i = 0; i < n_workers; i++) {
         p->workers[i] = CreateThread(NULL, 0, small_write_worker, p, 0, NULL);
     }
     return 0;
 }
 
+static int small_pool_drain(small_write_pool *p) {
+    EnterCriticalSection(&p->cs);
+    while (p->head != p->tail || p->in_flight > 0) {
+        SleepConditionVariableCS(&p->cv_drained, &p->cs, INFINITE);
+    }
+    LONG errs = farc_atomic_load_long(&p->errors);
+    LeaveCriticalSection(&p->cs);
+    return errs ? -1 : 0;
+}
+
 static int small_pool_push(small_write_pool *p, char *owned_path, uint8_t *owned_data,
                            size_t len, uint64_t mtime) {
     EnterCriticalSection(&p->cs);
-    while (p->errors == 0 && (p->tail - p->head) >= SMALL_QUEUE_CAP) {
+    while (farc_atomic_load_long(&p->errors) == 0 && (p->tail - p->head) >= SMALL_QUEUE_CAP) {
         SleepConditionVariableCS(&p->cv_not_full, &p->cs, INFINITE);
     }
-    if (p->errors > 0) {
+    if (farc_atomic_load_long(&p->errors) > 0) {
         LeaveCriticalSection(&p->cs);
         free(owned_path); free(owned_data);
         return -1;
@@ -973,7 +997,7 @@ static int small_pool_finish(small_write_pool *p) {
         free(p->jobs[i].out_path);
         free(p->jobs[i].data);
     }
-    return p->errors ? -1 : 0;
+    return farc_atomic_load_long(&p->errors) ? -1 : 0;
 }
 
 /* =========================================================================
@@ -1084,10 +1108,10 @@ static int zst_reader_refill(zst_reader *zr) {
         while (ctx->next_consume < ctx->table.num_frames) {
             seek_dec_slot *s = &ctx->ring[ctx->next_consume % (uint32_t)ctx->ring_size];
             EnterCriticalSection(&ctx->cs);
-            while (!s->done && !ctx->abort_flag) {
+            while (!s->done && !farc_atomic_load_long(&ctx->abort_flag)) {
                 SleepConditionVariableCS(&ctx->cv_ready, &ctx->cs, INFINITE);
             }
-            bool err = s->error || (ctx->abort_flag != 0);
+            bool err = s->error || (farc_atomic_load_long(&ctx->abort_flag) != 0);
             LeaveCriticalSection(&ctx->cs);
             if (err) { zr->error = true; return -1; }
 
@@ -1499,11 +1523,11 @@ static DWORD WINAPI prefetch_reader_worker(LPVOID arg) {
     for (;;) {
         size_t idx = 0;
         EnterCriticalSection(&ctx->cs);
-        while (!ctx->abort_flag && ctx->next_assign < ctx->count &&
+        while (!farc_atomic_load_long(&ctx->abort_flag) && ctx->next_assign < ctx->count &&
                (ctx->next_assign - ctx->next_consume) >= (size_t)ctx->ring_size) {
             SleepConditionVariableCS(&ctx->cv_free, &ctx->cs, INFINITE);
         }
-        if (ctx->abort_flag || ctx->next_assign >= ctx->count) {
+        if (farc_atomic_load_long(&ctx->abort_flag) || ctx->next_assign >= ctx->count) {
             LeaveCriticalSection(&ctx->cs);
             break;
         }
@@ -1629,9 +1653,9 @@ int farc_tarzst_create(const char *archive_path, const farc_file_list *files, co
                     size_t cidx = pctx.next_consume;
                     prefetch_slot *slot = &pctx.ring[cidx % (size_t)ring_size];
                     EnterCriticalSection(&pctx.cs);
-                    while (!slot->done && !pctx.abort_flag)
+                    while (!slot->done && !farc_atomic_load_long(&pctx.abort_flag))
                         SleepConditionVariableCS(&pctx.cv_ready, &pctx.cs, INFINITE);
-                    bool aborted = (pctx.abort_flag != 0) || slot->error;
+                    bool aborted = (farc_atomic_load_long(&pctx.abort_flag) != 0) || slot->error;
                     LeaveCriticalSection(&pctx.cs);
 
                     if (aborted) {
@@ -1744,12 +1768,18 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
 
     farc_dir_cache dcache;
     farc_dir_cache_init(&dcache);
-    if (op == TAR_OP_EXTRACT && out_dir && out_dir[0]) {
-        if (farc_mkdir_p_cached(out_dir, &dcache) != 0) {
-            farc_dir_cache_free(&dcache);
-            zst_reader_free(&zr);
-            CloseHandle(hin);
-            return -1;
+    farc_dir_cache seen_files;
+    memset(&seen_files, 0, sizeof(seen_files));
+    if (op == TAR_OP_EXTRACT) {
+        farc_dir_cache_init(&seen_files);
+        if (out_dir && out_dir[0]) {
+            if (farc_mkdir_p_cached(out_dir, &dcache) != 0) {
+                farc_dir_cache_free(&seen_files);
+                farc_dir_cache_free(&dcache);
+                zst_reader_free(&zr);
+                CloseHandle(hin);
+                return -1;
+            }
         }
     }
 
@@ -1971,53 +2001,67 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                 char *out_path = farc_join_path(out_dir, safe_rel);
                 if (!out_path) { rc = -1; }
                 else if (is_dir) {
-                    if (farc_mkdir_p_cached(out_path, &dcache) != 0) rc = -1;
+                    if (spool_active && farc_dir_cache_has(&seen_files, out_path)) {
+                        if (small_pool_drain(&spool) != 0) rc = -1;
+                    }
+                    if (rc == 0 && farc_ensure_safe_extract_path(out_dir, safe_rel, true, &dcache) != 0) rc = -1;
                     if (rc == 0 && padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
                     free(out_path);
                 } else if (is_reg) {
-                    if (farc_ensure_parent_dirs(out_path, &dcache) != 0) {
+                    if (farc_ensure_safe_extract_path(out_dir, safe_rel, false, &dcache) != 0) {
                         free(out_path); rc = -1;
-                    } else if (size <= SMALL_EXTRACT_LIMIT && threads > 1) {
-                        if (!spool_active) {
-                            if (small_pool_init(&spool, threads) != 0) { free(out_path); rc = -1; }
-                            else spool_active = true;
+                    } else {
+                        /* Drain small-file writer pool on NTFS case-insensitive path collisions */
+                        if (farc_dir_cache_has(&seen_files, out_path)) {
+                            if (spool_active && small_pool_drain(&spool) != 0) rc = -1;
+                        } else {
+                            farc_dir_cache_add(&seen_files, out_path);
                         }
-                        if (rc == 0) {
-                            uint8_t *fbuf = NULL;
-                            if (size > 0) {
-                                fbuf = (uint8_t *)malloc((size_t)size);
-                                if (!fbuf || zst_reader_read_exact(&zr, fbuf, (size_t)size, NULL) != 0) {
+                        if (rc != 0) {
+                            free(out_path);
+                        } else if (size <= SMALL_EXTRACT_LIMIT && threads > 1) {
+                            if (!spool_active) {
+                                if (small_pool_init(&spool, threads) != 0) { free(out_path); rc = -1; }
+                                else spool_active = true;
+                            }
+                            if (rc == 0) {
+                                uint8_t *fbuf = NULL;
+                                if (size > 0) {
+                                    fbuf = (uint8_t *)malloc((size_t)size);
+                                    if (!fbuf || zst_reader_read_exact(&zr, fbuf, (size_t)size, NULL) != 0) {
+                                        free(fbuf); free(out_path); rc = -1;
+                                    }
+                                }
+                                if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) {
                                     free(fbuf); free(out_path); rc = -1;
                                 }
+                                if (rc == 0 && small_pool_push(&spool, out_path, fbuf, (size_t)size, mtime) != 0) {
+                                    rc = -1;
+                                }
                             }
-                            if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) {
-                                free(fbuf); free(out_path); rc = -1;
+                        } else {
+                            wchar_t *wp = farc_utf8_to_wide_path(out_path);
+                            HANDLE hf = wp ? CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL)
+                                           : INVALID_HANDLE_VALUE;
+                            if (hf == INVALID_HANDLE_VALUE) { rc = -1; }
+                            else {
+                                if (size >= SMALL_EXTRACT_LIMIT) {
+                                    if (zst_reader_copy_large_async(&zr, hf, size) != 0) rc = -1;
+                                } else if (size > 0) {
+                                    uint8_t *tmp = (uint8_t *)malloc((size_t)size);
+                                    if (!tmp || zst_reader_read_exact(&zr, tmp, (size_t)size, NULL) != 0 ||
+                                        !farc_write_all(hf, tmp, (size_t)size)) rc = -1;
+                                    free(tmp);
+                                }
+                                if (rc == 0 && mtime > 0) farc_set_file_mtime_ft(hf, farc_unix_to_filetime(mtime));
+                                CloseHandle(hf);
+                                if (rc != 0 && wp) DeleteFileW(wp);
+                                if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) rc = -1;
                             }
-                            if (rc == 0 && small_pool_push(&spool, out_path, fbuf, (size_t)size, mtime) != 0) {
-                                rc = -1;
-                            }
+                            free(wp);
+                            free(out_path);
                         }
-                    } else {
-                        wchar_t *wp = farc_utf8_to_wide_path(out_path);
-                        HANDLE hf = wp ? CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL)
-                                       : INVALID_HANDLE_VALUE;
-                        free(wp);
-                        if (hf == INVALID_HANDLE_VALUE) { rc = -1; }
-                        else {
-                            if (size >= SMALL_EXTRACT_LIMIT) {
-                                if (zst_reader_copy_large_async(&zr, hf, size) != 0) rc = -1;
-                            } else if (size > 0) {
-                                uint8_t *tmp = (uint8_t *)malloc((size_t)size);
-                                if (!tmp || zst_reader_read_exact(&zr, tmp, (size_t)size, NULL) != 0 ||
-                                    !farc_write_all(hf, tmp, (size_t)size)) rc = -1;
-                                free(tmp);
-                            }
-                            if (rc == 0 && mtime > 0) farc_set_file_mtime_ft(hf, farc_unix_to_filetime(mtime));
-                            CloseHandle(hf);
-                            if (rc == 0 && pad_bytes > 0 && zst_reader_skip(&zr, pad_bytes) != 0) rc = -1;
-                        }
-                        free(out_path);
                     }
                 } else {
                     if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
@@ -2062,6 +2106,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
 
     free(pax_path);
     free(gnu_longname);
+    farc_dir_cache_free(&seen_files);
     farc_dir_cache_free(&dcache);
     zst_reader_free(&zr);
     CloseHandle(hin);
@@ -2137,32 +2182,38 @@ int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
     if (hin == INVALID_HANDLE_VALUE) return -1;
 
     HANDLE hout = INVALID_HANDLE_VALUE;
+    wchar_t *wout = NULL;
     if (!test_only) {
         const char *base = archive_path;
         for (const char *p = archive_path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
         size_t blen = strlen(base);
         if (blen > 4 && _stricmp(base + blen - 4, ".zst") == 0) blen -= 4;
         char *fname = farc_strndup(base, blen);
-        char *out_path = farc_join_path(out_dir, fname);
+        char safe_fname[4096];
+        bool ok_name = fname && farc_sanitize_arc_path(fname, safe_fname, sizeof(safe_fname));
         free(fname);
+        if (!ok_name) { CloseHandle(hin); return -1; }
 
         farc_dir_cache dcache;
         farc_dir_cache_init(&dcache);
-        if (out_dir && out_dir[0]) farc_mkdir_p_cached(out_dir, &dcache);
+        int safe_rc = farc_ensure_safe_extract_path(out_dir, safe_fname, false, &dcache);
         farc_dir_cache_free(&dcache);
+        if (safe_rc != 0) { CloseHandle(hin); return -1; }
 
-        wchar_t *wout = farc_utf8_to_wide_path(out_path);
+        char *out_path = farc_join_path(out_dir, safe_fname);
+        if (!out_path) { CloseHandle(hin); return -1; }
+        wout = farc_utf8_to_wide_path(out_path);
         free(out_path);
         if (!wout) { CloseHandle(hin); return -1; }
         hout = CreateFileW(wout, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-        free(wout);
-        if (hout == INVALID_HANDLE_VALUE) { CloseHandle(hin); return -1; }
+        if (hout == INVALID_HANDLE_VALUE) { free(wout); CloseHandle(hin); return -1; }
     }
 
     zst_reader zr;
     if (zst_reader_init(&zr, hin, threads) != 0) {
-        if (hout != INVALID_HANDLE_VALUE) CloseHandle(hout);
+        if (hout != INVALID_HANDLE_VALUE) { CloseHandle(hout); if (wout) DeleteFileW(wout); }
+        free(wout);
         CloseHandle(hin);
         return -1;
     }
@@ -2192,7 +2243,11 @@ int farc_zst_decompress_file(const char *archive_path, const char *out_dir,
     }
 
     zst_reader_free(&zr);
-    if (hout != INVALID_HANDLE_VALUE) CloseHandle(hout);
+    if (hout != INVALID_HANDLE_VALUE) {
+        CloseHandle(hout);
+        if (rc != 0 && wout) DeleteFileW(wout);
+    }
+    free(wout);
     CloseHandle(hin);
     return rc;
 }
