@@ -23,6 +23,13 @@ description: >-
 | `.tar.gz` / `.tgz` / `.gz` | Parallel RFC 1952 (`pigz`-style, any size) | Multi-member `libdeflate` AVX2 | **Read capped at 512 MB uncompressed** (see Caveats below!) |
 | `.tar` | Streaming | Streaming (`ustar` magic auto-detected) | Any size |
 
+## Decision Rule: `farc` vs Python vs `7z` / `tar`
+
+- **Use `farc` (default for CLI archive tasks):** quick listing/inspection (`l`), zero-unpack `grep` / `cat --lines`, PK-magic `.docx`/`.xlsx`/`.whl`/`.jar` inspection, selective `--glob` extraction, repo snapshots with `--code` / nested `.gitignore`, archive integrity / Zip-Slip / NTFS case-collision safety, and **all `.zst` / `.tar.zst` workflows** (Windows Python stdlib lacks `zstandard`, and `farc` streams/greps 100 MB Seekable `.zst` ~3x faster than `7z -so`).
+- **Stay in Python `zipfile`/`tarfile` (skip `subprocess` to `farc`)** ONLY when you are *already* writing an in-process Python data-processing script operating on small `.zip`/`.tar.gz` files (avoids subprocess overhead; still call `farc` for `.zst` or nested `.gitignore` packing).
+- **Use `7z.exe` / `tar.exe` directly** for `.7z`, `.rar`, `.xz`, `.bz2`, encrypted ZIPs, or reading `.gz`/`.tar.gz` larger than **512 MB uncompressed** (do not waste a turn trying `farc` on unsupported formats).
+- **Batch independent `farc --json` calls** into a single shell command whenever inspecting multiple archives to minimize LLM turns.
+
 ## Rules for AI Agents
 
 1. **Always pass `--json`** so output is structured and compact; on failures `stdout` returns `{"ok":false,"error":"<exact diagnostic>"}` so you rarely need to parse `stderr`.
@@ -38,7 +45,7 @@ description: >-
 
 ## Caveats & When to Fall Back (Read Carefully!)
 
-- **`.gz` / `.tar.gz` / `.tgz` 512 MB uncompressed read limit:** Because `libdeflate` is a whole-buffer decoder, reading/listing/extracting `.gz` and `.tar.gz` is strictly capped at **512 MB uncompressed** to prevent OOM bombs.
+- **`.gz` / `.tar.gz` / `.tgz` 512 MB uncompressed read limit:** Because `libdeflate` is a whole-buffer decoder, reading/listing/extracting `.gz` and `.tar.gz` decompresses the full gzip stream into RAM (strictly capped at **512 MB uncompressed** to prevent OOM bombs; fast up to hundreds of MB, but if you only need an early entry from a multi-hundred-MB `.tar.gz`, streaming `tar.exe` can exit sooner).
   - If `farc` returns `"gzip uncompressed size exceeds 512 MB in-memory limit"`, fall back to `tar.exe -xzf` or streaming Python `gzip`.
   - When **creating** new multi-GB archives for later searching, prefer `.tar.zst --seekable` or `.zst --seekable` (streams at any size with bounded RAM) instead of `.gz`.
 - **In-memory `cat` / `grep` / `t` ZIP cap:** Single ZIP entries >512 MB cannot be buffered in `cat`/`grep`/`t` (real extraction `farc x` handles multi-GB ZIP64 entries via file-backed mapping).
