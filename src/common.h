@@ -166,6 +166,8 @@ bool farc_entry_matches_glob(const char *entry_name, const char *glob_pat);
 /* Thread-safe first-error diagnostic capture (surfaced inside --json errors) */
 void farc_clear_error(void);
 void farc_set_error(const char *fmt, ...);
+void farc_set_quiet_stderr(bool quiet);
+void farc_err(const char *fmt, ...);
 const char *farc_get_error(void);
 void farc_emit_json_error(const char *fallback);
 

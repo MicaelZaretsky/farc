@@ -11,7 +11,7 @@ description: >-
 
 # farc: Windows Agent CLI Archiver (`v1.2.0`)
 
-`farc.exe` is installed on `PATH` (`C:\Users\Mikhail\farc\farc.exe`, 787.5 KB, zero external DLLs, ~27 ms cold launch).
+`farc.exe` is installed on `PATH` (`C:\Users\Mikhail\farc\farc.exe`, 786.5 KB, zero external DLLs, ~27 ms cold launch).
 
 ## Supported Formats & Hidden Superpowers
 
@@ -32,7 +32,7 @@ description: >-
 
 ## Rules for AI Agents
 
-1. **Always pass `--json`** (or use `farc batch`, which enforces JSON automatically); on failures `stdout` returns `{"ok":false,"error":"<exact diagnostic>"}`.
+1. **Always pass `--json`** (or use `farc batch`, which enforces JSON automatically); on failures `stdout` returns `{"ok":false,"error":"<exact diagnostic>"}` with **zero `stderr` output** (safe under PowerShell `$ErrorActionPreference = 'Stop'`).
 2. **Never unpack an archive just to inspect or search it:**
    - List with caps & filters: `farc l --json --max 50 --glob "*.py" archive.zip`
    - Parallel zero-unpack grep **with context lines** (saves an extra `cat` call!):
@@ -49,6 +49,20 @@ description: >-
 - **In-memory ZIP `cat` / `grep` / `t` cap:** Single ZIP entries >512 MB cannot be buffered in `cat`/`grep`/`t` (real extraction `farc x` handles multi-GB ZIP64 entries via file-backed mapping).
 - **Unsupported formats:** `.7z`, `.rar`, `.xz`, `.bz2`, `.iso`, password-encrypted ZIPs, multi-volume archives → go straight to `7z.exe`.
 - **Untrusted archives:** Hardened against Zip-Slip (`../`), NTFS junctions/reparse points, NTFS ADS (`:`), Win32 reserved names (`NUL`/`CON`), NTFS case-collision races, and 55M-exec `libFuzzer` bugs — still extract unknown third-party archives into an isolated temp directory.
+
+## JSON Output Schemas (`--json` / `farc batch`)
+
+All JSON responses are single-line NDJSON objects on `stdout` with **0 bytes on `stderr`**:
+
+- **Error (any command):** `{"ok":false,"error":"<exact diagnostic>"}`
+- **`a --json`:** `{"ok":true,"command":"a","format":"...","archive":"...","dry_run":bool,"seekable":bool,"entries":N,"skipped_entries":M,"bytes_in":B,"bytes_out":B,"ratio_pct":R,"elapsed_ms":ms,"throughput_mbps":S}`
+- **`t --json`:** `{"ok":true,"command":"t","archive":"...","elapsed_ms":ms}`
+- **`x --json` (`--sha256` adds `files`):** `{"ok":true,"command":"x","archive":"...","out_dir":"...","files":[{"name":"rel/path","path":"disk\\path","size":N,"sha256":"<64-hex>"}],"elapsed_ms":ms}`
+- **`l --json`:** `{"ok":true,"format":"...","archive":"...","total_entries":N,"shown_entries":K,"truncated":bool,"entries":[{"name":"...","is_dir":bool,"size":N}],"elapsed_ms":ms}`
+- **`cat --json`:** `{"ok":true,"file":"...","size":N,"returned_bytes":K,"line_start":A,"line_end":B,"total_lines":T,"content":"..."}`
+- **`grep --json` (`-C N` adds `before`/`after` string arrays):**
+  - Multi-file (`.zip`/`.tar.*`): `{"ok":true,"format":"...","archive":"...","pattern":"...","matches":[{"file":"...","line":123,"text":"...","before":[...],"after":[...]}],"matches_found":N,"files_scanned":M,"truncated":bool,"elapsed_ms":ms}`
+  - Single-file (`.zst`/`.gz`): same `matches` items with `{"line":123,"text":"..."}` (no `"file"`).
 
 ## Quick Reference
 

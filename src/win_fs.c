@@ -5,11 +5,16 @@
 /* ---------------- Thread-Safe Diagnostic Capture ---------------- */
 
 static volatile LONG g_last_err_set = 0;
+static volatile LONG g_quiet_stderr = 0;
 static char g_last_err_buf[512] = {0};
 
 void farc_clear_error(void) {
     g_last_err_buf[0] = '\0';
     InterlockedExchange(&g_last_err_set, 0);
+}
+
+void farc_set_quiet_stderr(bool quiet) {
+    InterlockedExchange(&g_quiet_stderr, quiet ? 1 : 0);
 }
 
 void farc_set_error(const char *fmt, ...) {
@@ -20,6 +25,29 @@ void farc_set_error(const char *fmt, ...) {
     vsnprintf(g_last_err_buf, sizeof(g_last_err_buf), fmt, ap);
     va_end(ap);
     g_last_err_buf[sizeof(g_last_err_buf) - 1] = '\0';
+}
+
+void farc_err(const char *fmt, ...) {
+    if (!fmt) return;
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    tmp[sizeof(tmp) - 1] = '\0';
+
+    const char *msg = tmp;
+    if (strncmp(msg, "farc: ", 6) == 0) msg += 6;
+    size_t len = strlen(msg);
+    while (len > 0 && (msg[len - 1] == '\n' || msg[len - 1] == '\r')) len--;
+    if (InterlockedCompareExchange(&g_last_err_set, 1, 0) == 0) {
+        size_t cp = len < sizeof(g_last_err_buf) - 1 ? len : sizeof(g_last_err_buf) - 1;
+        memcpy(g_last_err_buf, msg, cp);
+        g_last_err_buf[cp] = '\0';
+    }
+    if (!farc_atomic_load_long(&g_quiet_stderr)) {
+        fputs(tmp, stderr);
+    }
 }
 
 const char *farc_get_error(void) {
@@ -699,9 +727,8 @@ int farc_scan_inputs(const char *const *inputs, int n_inputs,
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) {
             DWORD err = GetLastError();
-            farc_set_error("cannot access '%s' (err=%lu)", clean, (unsigned long)err);
-            fprintf(stderr, "farc: cannot access '%s' (err=%lu)\n",
-                    clean, (unsigned long)err);
+            farc_err("farc: cannot access '%s' (err=%lu)\n",
+                     clean, (unsigned long)err);
             free(wpath);
             free(clean);
             rc = -1;
@@ -1008,8 +1035,7 @@ int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
                 if (attrs == INVALID_FILE_ATTRIBUTES ||
                     !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
                     (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                    farc_set_error("refusing to extract through reparse point/non-dir '%s'", full);
-                    fprintf(stderr, "farc: refusing to extract through reparse point/non-dir '%s'\n", full);
+                    farc_err("farc: refusing to extract through reparse point/non-dir '%s'\n", full);
                     free(w); free(full);
                     return -1;
                 }
@@ -1027,8 +1053,7 @@ int farc_ensure_safe_extract_path(const char *out_root, const char *safe_rel,
         free(wf);
         if (attrs != INVALID_FILE_ATTRIBUTES &&
             (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
-            farc_set_error("refusing to overwrite reparse point/directory '%s'", full);
-            fprintf(stderr, "farc: refusing to overwrite reparse point/directory '%s'\n", full);
+            farc_err("farc: refusing to overwrite reparse point/directory '%s'\n", full);
             free(full);
             return -1;
         }

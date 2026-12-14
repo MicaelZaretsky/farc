@@ -1,6 +1,6 @@
 # farc
 
-**farc** (*Fast Archiver*, `v1.2.0`) is a **787.5 KB, zero-DLL** Windows CLI archiver written in C11 (MinGW-w64 / GCC) on top of open-source **`libdeflate`** (MIT, AVX2/PCLMULQDQ, upstream commit `d168ceb`) and **full `zstd`** (BSD, upstream commit `328e415`, all levels `1..19`, LDM, runtime BMI2, and official Seekable Zstd Format).
+**farc** (*Fast Archiver*, `v1.2.0`) is a **786.5 KB, zero-DLL** Windows CLI archiver written in C11 (MinGW-w64 / GCC) on top of open-source **`libdeflate`** (MIT, AVX2/PCLMULQDQ, upstream commit `d168ceb`) and **full `zstd`** (BSD, upstream commit `328e415`, all levels `1..19`, LDM, runtime BMI2, and official Seekable Zstd Format).
 
 It focuses on fast `.zip` (plus `PK`-magic `.docx/.xlsx/.pptx/.whl/.jar/.apk/.epub` inspection), `.tar.zst`, `.zst`, `.tar.gz`/`.tgz`, `.gz` (unlimited streaming), and `.tar` workflows on Windows, native Win32 I/O throughput, and script/agent-friendly CLI ergonomics (`--json`, `farc batch` NDJSON, `--glob`, `grep -C`, `--sha256`, `--code`/`--gitignore`, `--dry-run`, zero-unpack `cat --lines`, and worker-parallel zero-unpack `grep`).
 

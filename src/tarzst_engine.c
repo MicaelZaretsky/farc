@@ -641,7 +641,7 @@ static int zst_writer_feed(zst_writer *zw, const void *data, size_t len, ZSTD_En
         ZSTD_outBuffer zout = { zw->out_buf, zw->out_cap, 0 };
         size_t rc = ZSTD_compressStream2(zw->cctx, &zout, &zin, mode);
         if (ZSTD_isError(rc)) {
-            fprintf(stderr, "farc: zstd compress error: %s\n", ZSTD_getErrorName(rc));
+            farc_err("farc: zstd compress error: %s\n", ZSTD_getErrorName(rc));
             zw->error = true;
             return -1;
         }
@@ -1247,7 +1247,7 @@ static DWORD WINAPI small_write_worker(LPVOID arg) {
                                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL)
                            : INVALID_HANDLE_VALUE;
             if (hf == INVALID_HANDLE_VALUE) {
-                fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
+                farc_err("farc: cannot create '%s' (err=%lu)\n",
                         path, (unsigned long)GetLastError());
                 InterlockedIncrement(&p->errors);
             } else {
@@ -1432,7 +1432,7 @@ static int zst_reader_init_ex(zst_reader *zr, HANDLE hin, int threads, farc_tar_
     if (codec == FARC_TAR_GZIP) {
         if (!has_size || fsz.QuadPart < 18) {
             farc_set_error("not a valid gzip stream");
-            fprintf(stderr, "farc: not a valid gzip stream\n");
+            farc_err("farc: not a valid gzip stream\n");
             if (zr->mmap_base) { UnmapViewOfFile(zr->mmap_base); zr->mmap_base = NULL; }
             if (zr->hmap) { CloseHandle(zr->hmap); zr->hmap = NULL; }
             return -1;
@@ -1626,7 +1626,7 @@ static int zst_reader_refill(zst_reader *zr) {
         ZSTD_outBuffer zout = { zr->out_buf, zr->out_cap, 0 };
         size_t rc = ZSTD_decompressStream(zr->dctx, &zout, &zr->zin);
         if (ZSTD_isError(rc)) {
-            fprintf(stderr, "farc: zstd decompress error: %s\n", ZSTD_getErrorName(rc));
+            farc_err("farc: zstd decompress error: %s\n", ZSTD_getErrorName(rc));
             zr->error = true;
             return -1;
         }
@@ -1673,7 +1673,7 @@ static int zst_reader_decode_into(zst_reader *zr, uint8_t *dst, size_t dst_cap, 
         ZSTD_outBuffer zout = { dst, dst_cap, 0 };
         size_t rc = ZSTD_decompressStream(zr->dctx, &zout, &zr->zin);
         if (ZSTD_isError(rc)) {
-            fprintf(stderr, "farc: zstd decompress error: %s\n", ZSTD_getErrorName(rc));
+            farc_err("farc: zstd decompress error: %s\n", ZSTD_getErrorName(rc));
             zr->error = true;
             return -1;
         }
@@ -2065,7 +2065,7 @@ int farc_tar_create_ex(const char *archive_path, const farc_file_list *files,
     if (hout == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         farc_set_error("cannot create '%s' (err=%lu)", archive_path, (unsigned long)err);
-        fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
+        farc_err("farc: cannot create '%s' (err=%lu)\n",
                 archive_path, (unsigned long)err);
         return -1;
     }
@@ -2239,7 +2239,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
         if (json_mode && (op == TAR_OP_LIST || op == TAR_OP_CAT || op == TAR_OP_GREP)) {
             farc_emit_json_error("cannot open archive");
         } else if (!json_mode) {
-            fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n", archive_path, (unsigned long)err);
+            farc_err("farc: cannot open '%s' (err=%lu)\n", archive_path, (unsigned long)err);
         }
         return -1;
     }
@@ -2331,7 +2331,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
         }
         if (!tar_verify_checksum(hdr)) {
             farc_set_error("invalid TAR header checksum");
-            if (!json_mode) fprintf(stderr, "farc: invalid TAR header checksum\n");
+            if (!json_mode) farc_err("farc: invalid TAR header checksum\n");
             rc = -1;
             break;
         }
@@ -2417,7 +2417,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
                 if (size > (512ULL * 1024ULL * 1024ULL)) {
                     farc_set_error("entry '%s' exceeds 512 MB in-memory cat limit", name);
                     if (json_mode) farc_emit_json_error("entry exceeds 512 MB in-memory cat limit");
-                    else fprintf(stderr, "farc: entry '%s' exceeds 512 MB in-memory cat limit\n", name);
+                    else farc_err("farc: entry '%s' exceeds 512 MB in-memory cat limit\n", name);
                     rc = -1;
                     break;
                 }
@@ -2510,7 +2510,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
             if (!farc_sanitize_arc_path(name, safe_rel, sizeof(safe_rel))) {
                 if (!is_dir) {
                     farc_set_error("unsafe TAR path rejected: '%s'", name);
-                    if (!json_mode) fprintf(stderr, "farc: unsafe TAR path rejected: '%s'\n", name);
+                    if (!json_mode) farc_err("farc: unsafe TAR path rejected: '%s'\n", name);
                     rc = -1;
                 } else if (padded > 0 && zst_reader_skip(&zr, padded) != 0) rc = -1;
             } else {
@@ -2646,7 +2646,7 @@ static int tarzst_walk(const char *archive_path, const char *out_dir,
             farc_json_print_str(stdout, arg_str ? arg_str : "");
             fputs("}\n", stdout);
         } else {
-            fprintf(stderr, "farc: entry '%s' not found in '%s'\n", arg_str ? arg_str : "", archive_path);
+            farc_err("farc: entry '%s' not found in '%s'\n", arg_str ? arg_str : "", archive_path);
         }
         rc = -1;
     }

@@ -119,6 +119,7 @@ static void emit_json_error(const char *msg) {
 
 static int farc_dispatch(int argc, char **argv, bool in_batch) {
     farc_clear_error();
+    farc_set_quiet_stderr(in_batch);
     if (argc < 2) {
         if (in_batch) emit_json_error("empty batch command");
         else print_help();
@@ -210,6 +211,7 @@ static int farc_dispatch(int argc, char **argv, bool in_batch) {
         }
     }
     if (in_batch && !opts.json_mode) opts.json_mode = 1;
+    farc_set_quiet_stderr(opts.json_mode != 0);
 
     int rc = 1;
     double t0 = farc_now_sec();

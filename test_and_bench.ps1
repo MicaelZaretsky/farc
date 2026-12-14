@@ -932,21 +932,30 @@ if (!$SkipTests) {
     }
     Write-Host "  [PASS] Multi-core parallel Seekable .zst grep (exact 2 MB frame-boundary match #32768)" -ForegroundColor Green
 
-    # 20e. 'farc batch' NDJSON single-process dispatcher (mixed ok + error + follow-up)
+    # 20e. 'farc batch' NDJSON single-process dispatcher (mixed ok + errors + zero stderr under EAP=Stop)
     $bOut = "$work\batch_out"
     $bLines = @(
         (@("l", "--json", $ctxZip) | ConvertTo-Json -Compress),
         (@("grep", "--json", "-C", "1", "--glob", "*.c", $ctxZip, "CTX_MATCH_OK") | ConvertTo-Json -Compress),
         (@("x", "--json", "--sha256", "--glob", "*.png", $ctxTgz, "-o", $bOut) | ConvertTo-Json -Compress),
         (@("t", "--json", "$work\does_not_exist.zip") | ConvertTo-Json -Compress),
+        (@("t", "--json", $s22Bad) | ConvertTo-Json -Compress),
         (@("grep", "--json", $sbZst, "FRAME_BOUNDARY_SPAN_OK") | ConvertTo-Json -Compress)
     ) -join "`n"
-    $bRes = ($bLines | & $farc batch) | ForEach-Object { $_ | ConvertFrom-Json }
-    if ($bRes.Count -ne 5 -or !$bRes[0].ok -or !$bRes[1].ok -or $bRes[1].matches[0].before[0] -ne 'l1_before' -or
-        !$bRes[2].ok -or $bRes[2].files[0].sha256 -ne $expSha -or $bRes[3].ok -or !$bRes[4].ok -or $bRes[4].matches[0].line -ne 32768) {
+    $bErrFile = "$work\batch_stderr.txt"
+    $ErrorActionPreference = 'Stop'
+    $bRes = ($bLines | & $farc batch 2>$bErrFile) | ForEach-Object { $_ | ConvertFrom-Json }
+    $ErrorActionPreference = $prevEap
+    $bErrLen = if (Test-Path $bErrFile) { (Get-Item $bErrFile).Length } else { 0 }
+    if ($bErrLen -ne 0) {
+        throw "farc batch wrote $bErrLen bytes to stderr in JSON mode: $(Get-Content $bErrFile -Raw)"
+    }
+    if ($bRes.Count -ne 6 -or !$bRes[0].ok -or !$bRes[1].ok -or $bRes[1].matches[0].before[0] -ne 'l1_before' -or
+        !$bRes[2].ok -or $bRes[2].files[0].sha256 -ne $expSha -or $bRes[3].ok -or !($bRes[3].error -match 'cannot open') -or
+        $bRes[4].ok -or !($bRes[4].error -match 'CRC32') -or !$bRes[5].ok -or $bRes[5].matches[0].line -ne 32768) {
         throw "farc batch NDJSON verification failed"
     }
-    Write-Host "  [PASS] 'farc batch' NDJSON persistent single-process mode (5 mixed commands)" -ForegroundColor Green
+    Write-Host "  [PASS] 'farc batch' NDJSON single-process mode (6 mixed cmds, 0-byte stderr under EAP=Stop)" -ForegroundColor Green
 
     Remove-Item -Recurse -Force $work
     Write-Host "ALL 54 CORRECTNESS, SECURITY, HARDENING, FORMAT, BATCH & INTEROP TESTS PASSED!" -ForegroundColor Green

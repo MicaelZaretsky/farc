@@ -112,7 +112,7 @@ static DWORD WINAPI small_compress_worker(LPVOID arg) {
             if (hf == INVALID_HANDLE_VALUE) {
                 DWORD err = GetLastError();
                 farc_set_error("cannot open '%s' (err=%lu)", fe->disk_path, (unsigned long)err);
-                fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n",
+                farc_err("farc: cannot open '%s' (err=%lu)\n",
                         fe->disk_path, (unsigned long)err);
                 slot->error = true;
                 goto publish;
@@ -383,7 +383,7 @@ static int write_large_file_entry(farc_buf_writer *bw, const farc_file_entry *fe
                             NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(wp);
     if (hf == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n",
+        farc_err("farc: cannot open '%s' (err=%lu)\n",
                 fe->disk_path, (unsigned long)GetLastError());
         return -1;
     }
@@ -572,7 +572,7 @@ int farc_zip_create(const char *archive_path, const farc_file_list *files, const
                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(warc);
     if (hout == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
+        farc_err("farc: cannot create '%s' (err=%lu)\n",
                 archive_path, (unsigned long)GetLastError());
         return -1;
     }
@@ -864,7 +864,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
     if (zr->file_h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         farc_set_error("cannot open '%s' (err=%lu)", archive_path, (unsigned long)err);
-        fprintf(stderr, "farc: cannot open '%s' (err=%lu)\n",
+        farc_err("farc: cannot open '%s' (err=%lu)\n",
                 archive_path, (unsigned long)err);
         return -1;
     }
@@ -872,7 +872,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(zr->file_h, &fsz) || fsz.QuadPart < 22) {
         farc_set_error("'%s' is not a valid ZIP archive", archive_path);
-        fprintf(stderr, "farc: '%s' is not a valid ZIP archive\n", archive_path);
+        farc_err("farc: '%s' is not a valid ZIP archive\n", archive_path);
         zip_reader_close(zr);
         return -1;
     }
@@ -902,7 +902,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
         }
     }
     if (eocd_pos < 0) {
-        fprintf(stderr, "farc: ZIP EOCD not found in '%s'\n", archive_path);
+        farc_err("farc: ZIP EOCD not found in '%s'\n", archive_path);
         zip_reader_close(zr);
         return -1;
     }
@@ -927,7 +927,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
     }
 
     if (cd_offset > zr->size || cd_size > zr->size - cd_offset) {
-        fprintf(stderr, "farc: corrupt ZIP central directory\n");
+        farc_err("farc: corrupt ZIP central directory\n");
         zip_reader_close(zr);
         return -1;
     }
@@ -949,7 +949,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
     while (pos + 46 <= cd_end && idx < (size_t)total_entries) {
         const uint8_t *p = zr->base + pos;
         if (farc_rd32(p) != ZIP_SIG_CDH) {
-            fprintf(stderr, "farc: invalid CDH signature at offset %llu\n", (unsigned long long)pos);
+            farc_err("farc: invalid CDH signature at offset %llu\n", (unsigned long long)pos);
             zr->count = idx; /* already-parsed entry names must be freed */
             zip_reader_close(zr);
             return -1;
@@ -968,7 +968,7 @@ static int zip_reader_open(zip_reader *zr, const char *archive_path) {
         uint64_t lfh_offset  = farc_rd32(p + 42);
 
         if (pos + 46 + name_len + extra_len + comm_len > cd_end) {
-            fprintf(stderr, "farc: truncated CDH entry\n");
+            farc_err("farc: truncated CDH entry\n");
             zr->count = idx; /* already-parsed entry names must be freed */
             zip_reader_close(zr);
             return -1;
@@ -1190,7 +1190,7 @@ int farc_zip_cat(const char *archive_path, const char *entry_path, const farc_op
             farc_json_print_str(stdout, entry_path);
             fputs("}\n", stdout);
         } else {
-            fprintf(stderr, "farc: entry '%s' not found in '%s'\n", entry_path, archive_path);
+            farc_err("farc: entry '%s' not found in '%s'\n", entry_path, archive_path);
         }
         zip_reader_close(&zr);
         return -1;
@@ -1204,7 +1204,7 @@ int farc_zip_cat(const char *archive_path, const char *entry_path, const farc_op
     if (rc == 0) {
         farc_emit_cat_output(found->name_utf8, data, (size_t)found->uncomp_size, opts);
     } else if (!opts || !opts->json_mode) {
-        fprintf(stderr, "farc: failed to decompress '%s'\n", found->name_utf8);
+        farc_err("farc: failed to decompress '%s'\n", found->name_utf8);
     }
     if (valloc) VirtualFree((void *)data, 0, MEM_RELEASE);
     if (ld) libdeflate_free_decompressor(ld);
@@ -1409,37 +1409,37 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
                              struct libdeflate_decompressor *ld,
                              ZSTD_DCtx *zd, uint8_t *scratch, size_t scratch_cap) {
     if (e->lfh_offset > zr->size || zr->size - e->lfh_offset < 30) {
-        fprintf(stderr, "farc: LFH out of bounds for '%s'\n", e->name_utf8);
+        farc_err("farc: LFH out of bounds for '%s'\n", e->name_utf8);
         return -1;
     }
     const uint8_t *lfh = zr->base + e->lfh_offset;
     if (farc_rd32(lfh) != ZIP_SIG_LFH) {
-        fprintf(stderr, "farc: invalid LFH signature for '%s'\n", e->name_utf8);
+        farc_err("farc: invalid LFH signature for '%s'\n", e->name_utf8);
         return -1;
     }
     uint16_t lfh_nlen = farc_rd16(lfh + 26);
     uint16_t lfh_elen = farc_rd16(lfh + 28);
     uint64_t hdr_total = 30ULL + (uint64_t)lfh_nlen + (uint64_t)lfh_elen;
     if (hdr_total > zr->size - e->lfh_offset) {
-        fprintf(stderr, "farc: LFH header out of bounds for '%s'\n", e->name_utf8);
+        farc_err("farc: LFH header out of bounds for '%s'\n", e->name_utf8);
         return -1;
     }
     uint64_t data_off = e->lfh_offset + hdr_total;
     if (e->comp_size > zr->size - data_off) {
-        fprintf(stderr, "farc: compressed payload out of bounds for '%s'\n", e->name_utf8);
+        farc_err("farc: compressed payload out of bounds for '%s'\n", e->name_utf8);
         return -1;
     }
     const uint8_t *src = zr->base + data_off;
 
     if (e->flags & 0x0001U) {
-        fprintf(stderr, "farc: encrypted ZIP entry not supported: '%s'\n", e->name_utf8);
+        farc_err("farc: encrypted ZIP entry not supported: '%s'\n", e->name_utf8);
         return -1;
     }
 
     /* Empty file fast path */
     if (e->uncomp_size == 0) {
         if (e->crc32 != 0) {
-            fprintf(stderr, "farc: CRC mismatch on empty file '%s'\n", e->name_utf8);
+            farc_err("farc: CRC mismatch on empty file '%s'\n", e->name_utf8);
             return -1;
         }
         if (!test_only) {
@@ -1463,12 +1463,12 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
     /* STORE (method 0) fast path: zero-copy directly from mmap! */
     if (e->method == FARC_ZIP_STORE) {
         if (e->comp_size != e->uncomp_size) {
-            fprintf(stderr, "farc: STORE size mismatch for '%s'\n", e->name_utf8);
+            farc_err("farc: STORE size mismatch for '%s'\n", e->name_utf8);
             return -1;
         }
         uint32_t crc = libdeflate_crc32(0, src, (size_t)e->uncomp_size);
         if (crc != e->crc32) {
-            fprintf(stderr, "farc: CRC32 mismatch for '%s' (got %08X, expected %08X)\n",
+            farc_err("farc: CRC32 mismatch for '%s' (got %08X, expected %08X)\n",
                     e->name_utf8, crc, e->crc32);
             return -1;
         }
@@ -1529,7 +1529,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         }
         free(wp_out);
         if (bad) {
-            fprintf(stderr, "farc: Zstd stream integrity error for '%s'\n", e->name_utf8);
+            farc_err("farc: Zstd stream integrity error for '%s'\n", e->name_utf8);
             return -1;
         }
         if (hash_out) {
@@ -1542,7 +1542,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
     }
 
     if (e->method != FARC_ZIP_DEFLATE && e->method != FARC_ZIP_ZSTD) {
-        fprintf(stderr, "farc: unsupported ZIP method %u for '%s'\n", e->method, e->name_utf8);
+        farc_err("farc: unsupported ZIP method %u for '%s'\n", e->method, e->name_utf8);
         return -1;
     }
 
@@ -1554,7 +1554,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         farc_set_error("entry '%s' exceeds %llu MB in-memory test limit",
                        e->name_utf8 ? e->name_utf8 : "",
                        (unsigned long long)(ZIP_INMEM_MAX_BYTES >> 20));
-        fprintf(stderr, "farc: entry '%s' exceeds %llu MB in-memory test limit\n",
+        farc_err("farc: entry '%s' exceeds %llu MB in-memory test limit\n",
                 e->name_utf8 ? e->name_utf8 : "",
                 (unsigned long long)(ZIP_INMEM_MAX_BYTES >> 20));
         return -1;
@@ -1600,7 +1600,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         enum libdeflate_result res = libdeflate_deflate_decompress(
             ld, src, (size_t)e->comp_size, dst, (size_t)e->uncomp_size, &actual_out);
         if (res != LIBDEFLATE_SUCCESS || actual_out != (size_t)e->uncomp_size) {
-            fprintf(stderr, "farc: Deflate decompress failed for '%s' (res=%d)\n",
+            farc_err("farc: Deflate decompress failed for '%s' (res=%d)\n",
                     e->name_utf8, (int)res);
             rc = -1;
         }
@@ -1608,7 +1608,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         size_t zrc = ZSTD_decompressDCtx(zd, dst, (size_t)e->uncomp_size,
                                          src, (size_t)e->comp_size);
         if (ZSTD_isError(zrc) || zrc != (size_t)e->uncomp_size) {
-            fprintf(stderr, "farc: Zstd decompress failed for '%s'\n", e->name_utf8);
+            farc_err("farc: Zstd decompress failed for '%s'\n", e->name_utf8);
             rc = -1;
         }
     }
@@ -1618,7 +1618,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
         if (crc != e->crc32) {
             farc_set_error("CRC32 mismatch for '%s' (got %08X, expected %08X)",
                            e->name_utf8, crc, e->crc32);
-            fprintf(stderr, "farc: CRC32 mismatch for '%s' (got %08X, expected %08X)\n",
+            farc_err("farc: CRC32 mismatch for '%s' (got %08X, expected %08X)\n",
                     e->name_utf8, crc, e->crc32);
             rc = -1;
         }
@@ -1644,7 +1644,7 @@ static int extract_one_entry(const zip_reader *zr, const zip_parsed_entry *e,
                 hf = CreateFileW(wp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
                 if (hf == INVALID_HANDLE_VALUE) {
-                    fprintf(stderr, "farc: cannot create '%s' (err=%lu)\n",
+                    farc_err("farc: cannot create '%s' (err=%lu)\n",
                             e->out_path, (unsigned long)GetLastError());
                     rc = -1;
                 } else {
@@ -1741,7 +1741,7 @@ int farc_zip_extract(const char *archive_path, const char *out_dir, const farc_o
         if (!farc_sanitize_arc_path(e->name_utf8, safe_rel, sizeof(safe_rel))) {
             if (!e->is_dir) {
                 farc_set_error("unsafe path rejected: '%s'", e->name_utf8 ? e->name_utf8 : "");
-                fprintf(stderr, "farc: unsafe path skipped/rejected: '%s'\n",
+                farc_err("farc: unsafe path skipped/rejected: '%s'\n",
                         e->name_utf8 ? e->name_utf8 : "");
                 rc = -1;
                 break;
